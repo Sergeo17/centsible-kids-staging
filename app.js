@@ -1,0 +1,1955 @@
+import * as E from './engine.js?v=16';
+import { API_URL, APPLE_CLIENT_ID, APPLE_REDIRECT_URI, GOOGLE_CLIENT_ID } from './config.js?v=16';
+const { fmt, fmtSigned, fmtDay, fmtDayShort, fmtDayLong, fmtPct } = E;
+
+const KEY = 'piggy-bank-demo-v1';
+const KEY_OLD = 'bank-of-oink-demo-v1';
+const BRAND = 'Piggy Bank';
+const THEME_KEY = 'piggy-bank-theme-v1';
+const realToday = () => { const n = new Date(); return E.fromYMD(n.getFullYear(), n.getMonth() + 1, n.getDate()); };
+const freshState = () => E.seed(realToday());
+function load() {
+  try {
+    for (const k of [KEY, KEY_OLD]) {
+      const raw = localStorage.getItem(k);
+      if (raw) { const s = E.migrate(JSON.parse(raw)); if (s && s.kids) return s; }
+    }
+  } catch (e) {}
+  return freshState();
+}
+// ---------- device setup: demo vs. our real family bank ----------
+const DEVICE_KEY = 'piggy-bank-device-v1', SESSION_KEY = 'piggy-bank-session-v1', PROFILES_KEY = 'piggy-bank-profiles-v1';
+// v12: the family bank API (no more Apps Script / family code). ?api= overrides it for local testing.
+// ?api= is a local-testing knob only (localhost); a link can never point a device at another server.
+const API_OVERRIDE = (() => { try { const a = new URLSearchParams(location.search).get('api') || ''; return /^http:\/\/(localhost|127\.0\.0\.1):\d+\/?$/.test(a) ? a.replace(/\/$/, '') : ''; } catch (e) { return ''; } })();
+const getJSON = (k, st = localStorage) => { try { return JSON.parse(st.getItem(k) || 'null'); } catch (e) { return null; } };
+const setJSON = (k, v, st = localStorage) => { try { if (v == null) st.removeItem(k); else st.setItem(k, JSON.stringify(v)); } catch (e) {} };
+let dev = getJSON(DEVICE_KEY);            // { mode: 'demo' | 'real', v: 2, apiUrl, familyId, deviceToken, real? }
+// Devices set up for the old Apps Script bank (family code) start fresh.
+if (dev && dev.mode === 'real' && dev.v !== 2) { dev = null; setJSON(DEVICE_KEY, null); setJSON(SESSION_KEY, null); setJSON(PROFILES_KEY, null); }
+if (dev && dev.mode === 'demo' && dev.real && dev.real.v !== 2) { dev.real = null; setJSON(DEVICE_KEY, dev); }
+const isReal = () => !!(dev && dev.mode === 'real');
+const apiBase = () => (isReal() && dev.apiUrl) || API_OVERRIDE || API_URL;
+const appUrl = () => location.origin + location.pathname.replace(/index\.html$/, '');
+let sess = isReal() ? getJSON(SESSION_KEY) : null;   // { token, role, kid, parent, exp }
+if (sess && !(sess.exp > Date.now())) { sess = null; setJSON(SESSION_KEY, null); }
+let profiles = isReal() ? getJSON(PROFILES_KEY) : null;
+function profileState(p) {
+  const s = E.newState(realToday());
+  p = p || { kids: [], parents: [] };
+  s.kids = {}; p.kids.forEach(k => { s.kids[k.id] = { ...k, grade: '', savePct: 50 }; });
+  s.kidOrder = p.kids.map(k => k.id); s.parents = p.parents; s.charities = []; s.real = true; delete s.parentCode;
+  return s;
+}
+let S = isReal() ? profileState(profiles) : load();
+const persist = () => { if (isReal()) return; try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} };
+persist();
+
+const ui = { screen: dev ? 'home' : 'welcome', busy: false, dirty: false, setupApi: '', parentPick: null, kid: null, tab: 'home', parent: null, ptab: 'overview', pKid: null, stmt: null, pin: '', pinErr: '', more: {}, pMoney: { kid: null, action: 'deposit' }, projMode: 'save', weeklySave: null, charity: null, invite: '', signup: null, setupStep: '', inviteRec: null, familyName: '', identities: null, identLoading: false };
+try { ui.invite = (new URLSearchParams(location.search).get('invite') || '').toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 11); } catch (e) {}
+if (ui.invite && !(isReal() && sess && sess.role === 'parent')) ui.screen = 'welcome';
+try { const su = getJSON('piggy-bank-signup-v1', sessionStorage); if (su && su.exp > Date.now()) { ui.signup = su; if (!sess) { ui.screen = 'setup'; ui.setupStep = 'family'; } } } catch (e) {}
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const kidList = () => S.kidOrder.map(k => S.kids[k]);
+const sister = kid => S.kids[E.siblingOf(S, kid)];
+const parentPeek = () => ui.screen === 'parent' && !!(ui.pKid && S.kids[ui.pKid]);
+const EMOJI_KEY = 'piggy-bank-emoji-v1';
+const KID_EMOJIS = E.KID_EMOJIS;
+function emojiOverrides() { return getJSON(EMOJI_KEY) || {}; }
+function applyEmojiOverrides() {
+  const o = emojiOverrides();
+  Object.keys(o).forEach(id => { if (S.kids && S.kids[id] && o[id]) S.kids[id].emoji = o[id]; });
+}
+function rememberEmoji(kid, emoji) {
+  const o = emojiOverrides(); o[kid] = emoji; setJSON(EMOJI_KEY, o);
+  if (S.kids[kid]) S.kids[kid].emoji = emoji;
+}
+
+const bucketWord = t => ({ spend: 'Spend', save: 'Save', give: 'Give', gift: 'Gift' }[t.bucket] || '');
+const matchLabel = () => { const b = S.settings.matchBps || 0; return b === 0 ? 'off' : b === 5000 ? '0.5×' : b === 20000 ? '2×' : (b / 10000).toString().replace(/\.0$/, '') + '×'; };
+const bal = (k, b) => E.balance(S, k, b);
+const avatar = (k, cls = '') => `<span class="avatar ${cls}" style="--c:${k.color}" aria-hidden="true">${k.emoji}</span>`;
+const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
+const dayWord = n => n === 0 ? 'today' : n === 1 ? 'tomorrow' : 'in ' + n + ' days';
+
+
+function themePref() { try { return localStorage.getItem(THEME_KEY) || 'auto'; } catch (e) { return 'auto'; } }
+function systemDark() { return matchMedia('(prefers-color-scheme: dark)').matches; }
+function resolvedTheme() { const p = themePref(); return p === 'dark' || (p !== 'light' && systemDark()) ? 'dark' : 'light'; }
+function applyTheme() {
+  const p = themePref(), r = resolvedTheme();
+  document.documentElement.setAttribute('data-theme', p);
+  document.documentElement.setAttribute('data-resolved', r);
+  const meta = document.querySelector('meta[name=theme-color]'); if (meta) meta.content = r === 'dark' ? '#241c20' : '#ffb3c1';
+  const bar = document.querySelector('meta[name=apple-mobile-web-app-status-bar-style]'); if (bar) bar.content = r === 'dark' ? 'black-translucent' : 'default';
+}
+applyTheme();
+try { matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (themePref() === 'auto') applyTheme(); }); } catch (e) {}
+
+function toast(msg, bad) { const t = $('#toast'); t.textContent = msg; t.className = 'toast show' + (bad ? ' bad' : ''); clearTimeout(toast._t); toast._t = setTimeout(() => t.className = 'toast', 2800); }
+
+// ---------- small components ----------
+const PASS_LEN_KEY = 'piggy-bank-pass-len-v1';
+const passLenIgnore = new Set();
+function parentPassLen(id) {
+  const map = getJSON(PASS_LEN_KEY) || {};
+  const n = id != null ? +map[id] : 0;
+  return (n >= 6 && n <= 12) ? n : null;
+}
+function rememberParentPassLen(id, len) {
+  if (!id || len < 6 || len > 12) return;
+  const map = getJSON(PASS_LEN_KEY) || {};
+  map[id] = len;
+  setJSON(PASS_LEN_KEY, map);
+}
+function pinExpected() {
+  if (ui.screen === 'pin') return 4;
+  if (ui.screen === 'parentCode') {
+    if (!isReal()) return String(S.parentCode || '').length || 4;
+    const id = ui.parentPick && ui.parentPick.id;
+    if (id && passLenIgnore.has(id)) return null;
+    return parentPassLen(id);
+  }
+  return 4;
+}
+const pinMax = () => pinExpected() || 12;
+const pinDotCount = () => pinExpected() || Math.max(6, ui.pin.length || 6);
+let pinSubmitting = false;
+function paintPin() {
+  const dots = document.querySelector('.dots');
+  const err = document.querySelector('.pin-err');
+  const inp = document.getElementById('pin-type');
+  const nd = pinDotCount();
+  if (dots) {
+    if (dots.children.length !== nd) {
+      dots.innerHTML = Array.from({ length: nd }, (_, i) => `<i class="dot ${i < ui.pin.length ? 'on' : ''}"></i>`).join('');
+    } else {
+      [...dots.children].forEach((d, i) => d.classList.toggle('on', i < ui.pin.length));
+    }
+    dots.classList.toggle('shake', !!ui.pinErr);
+    dots.classList.toggle('busy', !!(ui.busy || pinSubmitting));
+  }
+  if (err) err.textContent = ui.pinErr || ' ';
+  if (inp && inp.value !== ui.pin) inp.value = ui.pin;
+  const ok = document.querySelector('.key-ok');
+  if (ok) ok.classList.toggle('quiet', !!pinExpected());
+}
+function focusPinInput() {
+  if (ui.screen !== 'pin' && ui.screen !== 'parentCode') return;
+  const inp = document.getElementById('pin-type');
+  if (!inp || ui.busy) return;
+  inp.value = ui.pin;
+  try { inp.focus({ preventScroll: true }); } catch (e) { try { inp.focus(); } catch (e2) {} }
+}
+function submitPin() {
+  if (ui.busy || pinSubmitting) return true;
+  pinSubmitting = true;
+  if (isReal()) {
+    const p = realLogin();
+    return Promise.resolve(p).finally(() => { pinSubmitting = false; });
+  }
+  render();
+  setTimeout(() => {
+    const code = ui.screen === 'pin' ? (S.kids[ui.kid] && S.kids[ui.kid].pin) : S.parentCode;
+    if (ui.pin === code) {
+      if (ui.screen === 'pin') { ui.screen = 'kid'; ui.tab = 'home'; ui.stmt = null; }
+      else ui.screen = 'parentWho';
+      ui.pin = ''; ui.pinErr = '';
+    } else {
+      ui.pinErr = 'Oops, try again';
+      ui.pin = '';
+    }
+    pinSubmitting = false;
+    render();
+  }, 180);
+  return true;
+}
+function pinEntry(v) {
+  if (ui.busy || pinSubmitting) return true;
+  if (ui.screen !== 'pin' && ui.screen !== 'parentCode') return true;
+  const max = pinMax(), expected = pinExpected();
+  if (v === 'ok') {
+    if (ui.screen === 'parentCode' && ui.pin.length < 6) { ui.pinErr = 'Use at least 6 numbers'; paintPin(); return true; }
+    if (ui.screen === 'pin' && ui.pin.length < 4) return true;
+    return submitPin();
+  }
+  if (v === 'back') { ui.pin = ui.pin.slice(0, -1); ui.pinErr = ''; paintPin(); return true; }
+  if (!/^[0-9]$/.test(v)) return true;
+  if (ui.pin.length >= max) return true;
+  ui.pinErr = '';
+  ui.pin += v;
+  paintPin();
+  if (expected && ui.pin.length === expected) return submitPin();
+  return true;
+}
+function onPinInput(e) {
+  if (ui.screen !== 'pin' && ui.screen !== 'parentCode') return;
+  if (ui.busy || pinSubmitting) { e.target.value = ui.pin; return; }
+  const digits = String(e.target.value || '').replace(/\D/g, '').slice(0, pinMax());
+  ui.pin = digits;
+  ui.pinErr = '';
+  paintPin();
+  const expected = pinExpected();
+  if (expected && ui.pin.length === expected) submitPin();
+}
+function keypad() {
+  const expected = pinExpected(), max = pinMax(), nd = pinDotCount();
+  const showOk = ui.screen === 'parentCode' && !expected;
+  const dots = Array.from({ length: nd }, (_, i) => `<i class="dot ${i < ui.pin.length ? 'on' : ''}"></i>`).join('');
+  const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'x', '0', 'b'].map(k => k === 'x' ? (showOk ? '<button class="key key-ok" data-act="key" data-v="ok" aria-label="OK">OK</button>' : '<span></span>') : k === 'b' ? '<button class="key key-alt" data-act="key" data-v="back" aria-label="Delete">⌫</button>' : `<button class="key" data-act="key" data-v="${k}">${k}</button>`).join('');
+  const label = ui.screen === 'pin' ? 'PIN' : 'Passcode';
+  return `<div class="pin-entry">
+    <form class="pin-type-form" action="#" autocomplete="off">
+      <label class="sr-only" for="pin-type">${label}</label>
+      <input id="pin-type" class="pin-type" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code" maxlength="${max}" enterkeyhint="${showOk ? 'done' : 'go'}" autocapitalize="off" autocorrect="off" spellcheck="false" value="">
+    </form>
+    <div class="dots ${ui.pinErr ? 'shake' : ''} ${ui.busy ? 'busy' : ''}" aria-hidden="true">${dots}</div>
+  </div><p class="pin-err" role="status">${esc(ui.pinErr) || '&nbsp;'}</p><div class="keypad">${keys}</div>`;
+}
+function txRow(t, who) {
+  const paid = t.cat === 'donate' && (S.donations || []).some(d => d.id === t.donationId && d.payoutId);
+  return `<li class="tx"><span class="tx-ic">${t.emoji || '💰'}</span><div class="tx-m"><b>${esc(t.label)}${paid ? ' <span class="donated-badge">Donated</span>' : ''}</b><small>${fmtDay(t.day)}${who ? ' · ' + esc(who(t)) : ''}${t.note ? ' · ' + esc(t.note) : ''}</small></div><span class="amt ${t.cents < 0 ? 'neg' : 'pos'}">${fmtSigned(t.cents)}</span></li>`;
+}
+function txList(list, key, who) {
+  const lim = ui.more[key] ? 60 : 8; const items = list.slice(0, lim).map(t => txRow(t, who)).join('');
+  return `<ul class="txs">${items || '<li class="empty">Nothing yet</li>'}</ul>${list.length > lim ? `<button class="link" data-act="more" data-k="${key}">Show more</button>` : ''}`;
+}
+const kidTxs = (kid, bucket) => S.txs.filter(t => t.kid === kid && (!bucket || t.bucket === bucket)).sort((a, b) => b.day - a.day || b.id - a.id);
+const lastPayday = kid => { const it = S.txs.filter(t => t.kid === kid && t.cat === 'interest'); if (!it.length) return null; const d = Math.max(...it.map(t => t.day)); return { day: d, cents: it.filter(t => t.day === d).reduce((a, t) => a + t.cents, 0) }; };
+const estNext = kid => E.spendInterestFor(S, bal(kid, 'spend')) + E.saveInterestFor(S, kid, bal(kid, 'save'));
+
+
+// ---------- SVG charts (no library) ----------
+const svg = (w, h, inner, label) => `<svg class="chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="${esc(label || '')}">${inner}</svg>`;
+const fmtAxis = c => '$' + Math.round(c / 100).toLocaleString('en-US');
+function niceMax(max, want) {
+  const steps = [50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000];
+  for (const st of steps) { const n = Math.ceil(max / st); if (n >= 2 && n <= want) return { ymax: Math.max(st, n * st), step: st }; }
+  const st = steps.find(v => v * 4 >= max) || steps[steps.length - 1];
+  return { ymax: Math.max(st, Math.ceil(max / st) * st), step: st };
+}
+function balanceChart(points) {
+  if (!points || points.length < 2) return '<p class="empty">Not enough history yet</p>';
+  const w = 320, h = 190, L = 42, R = 10, T = 16, B = 28, iw = w - L - R, ih = h - T - B;
+  const { ymax, step } = niceMax(Math.max(...points.map(p => p.total), 1), 5);
+  const x = i => L + iw * i / (points.length - 1);
+  const y = v => T + ih - ih * v / ymax;
+  const ticks = []; for (let v = 0; v <= ymax; v += step) ticks.push(v);
+  const grid = ticks.map(v => `<line x1="${L}" x2="${w - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--line)" stroke-width="1"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end">${fmtAxis(v)}</text>`).join('');
+  const area = (top, bot) => {
+    const t = points.map((p, i) => `${x(i).toFixed(1)},${y(top(p)).toFixed(1)}`).join(' L ');
+    const b = points.map((p, i) => `${x(i).toFixed(1)},${y(bot(p)).toFixed(1)}`).reverse().join(' L ');
+    return `M ${t} L ${b} Z`;
+  };
+  const line = points.map((p, i) => `${x(i).toFixed(1)},${y(p.total).toFixed(1)}`).join(' ');
+  const labs = [0, points.length - 1].map((i, k) => `<text x="${x(i)}" y="${h - 6}" text-anchor="${k ? 'end' : 'start'}">${E.fmtDayShort(points[i].day)}</text>`).join('');
+  return svg(w, h, `${grid}<path d="${area(p => p.save, () => 0)}" fill="var(--save)" fill-opacity="0.5"/><path d="${area(p => p.total, p => p.save)}" fill="var(--spend)" fill-opacity="0.55"/><polyline points="${line}" fill="none" stroke="var(--ink)" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>${labs}`, 'Spend and Save over time')
+    + `<ul class="legend"><li><i style="background:var(--spend)"></i>💸 Spend</li><li><i style="background:var(--save)"></i>🐷 Save <small style="font-weight:600;color:var(--muted)">(stacked, so the top line is all your money)</small></li></ul>`;
+}
+function donutChart(src) {
+  const parts = src.parts, total = src.totalIn;
+  if (total <= 0) return '<p class="empty">No money in yet</p>';
+  const cx = 80, cy = 80, r = 56, sw = 24;
+  let a = -Math.PI / 2, slices = [];
+  const vis = parts.filter(p => p.cents > 0);
+  if (vis.length === 1) slices.push(`<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${vis[0].color}" stroke-width="${sw}"/>`);
+  else for (const p of vis) {
+    const da = p.cents / total * Math.PI * 2, a2 = a + da;
+    const x1 = cx + r * Math.cos(a), y1 = cy + r * Math.sin(a), x2 = cx + r * Math.cos(a2), y2 = cy + r * Math.sin(a2);
+    slices.push(`<path d="M ${x1.toFixed(2)} ${y1.toFixed(2)} A ${r} ${r} 0 ${da > Math.PI ? 1 : 0} 1 ${x2.toFixed(2)} ${y2.toFixed(2)}" fill="none" stroke="${p.color}" stroke-width="${sw}"/>`);
+    a = a2;
+  }
+  const legend = `<ul class="legend">${parts.map(p => `<li><i style="background:${p.color}"></i>${p.emoji} ${esc(p.label)}<span>${fmt(p.cents)}</span></li>`).join('')}</ul>`;
+  return `<div class="donut-wrap">${svg(160, 160, slices.join('') + `<text x="${cx}" y="${cy - 6}" text-anchor="middle" fill="var(--muted)" font-size="12">In all</text><text x="${cx}" y="${cy + 16}" text-anchor="middle" fill="var(--ink)" font-size="15" font-weight="900">${fmt(total)}</text>`, 'Where money came from')}${legend}</div>`;
+}
+function interestBars(rows) {
+  if (!rows.length || !rows.some(r => r.cents)) return '<p class="empty">No interest yet — it shows up on the 1st of the month!</p>';
+  const w = 320, h = 190, L = 42, R = 10, T = 18, B = 28, iw = w - L - R, ih = h - T - B;
+  const { ymax, step } = niceMax(Math.max(...rows.map(r => r.cents), 1), 5);
+  const y = v => T + ih - ih * v / ymax;
+  const n = rows.length, gap = 8, bw = Math.min(40, (iw - gap * (n + 1)) / n);
+  const off = L + (iw - (bw + gap) * n + gap) / 2;
+  const ticks = []; for (let v = 0; v <= ymax; v += step) ticks.push(v);
+  const grid = ticks.map(v => `<line x1="${L}" x2="${w - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--line)" stroke-width="1"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end">${fmtAxis(v)}</text>`).join('');
+  const bars = rows.map((r, i) => {
+    const x = off + i * (bw + gap), bh = r.cents ? Math.max(4, ih * r.cents / ymax) : 0, yy = T + ih - bh;
+    return `<rect x="${x}" y="${yy}" width="${bw}" height="${bh}" rx="6" fill="var(--save)" fill-opacity="${r.partial ? .55 : 1}"/><text x="${x + bw / 2}" y="${h - 8}" text-anchor="middle">${r.label}</text>`;
+  }).join('');
+  return svg(w, h, grid + bars, 'Interest earned each month');
+}
+function projLine(series, marks) {
+  if (series.length < 2) return '';
+  const w = 320, h = 170, L = 42, R = 14, T = 16, B = 28, iw = w - L - R, ih = h - T - B;
+  const { ymax, step } = niceMax(Math.max(...series.map(p => p.total), 1), 4);
+  const xOf = d => { const a = series[0].day, b = series[series.length - 1].day; return L + iw * (d - a) / Math.max(1, b - a); };
+  const y = v => T + ih - ih * v / ymax;
+  const ticks = []; for (let v = 0; v <= ymax; v += step) ticks.push(v);
+  const grid = ticks.map(v => `<line x1="${L}" x2="${w - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--line)" stroke-width="1"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end">${fmtAxis(v)}</text>`).join('');
+  const line = series.map(p => `${xOf(p.day).toFixed(1)},${y(p.total).toFixed(1)}`).join(' ');
+  const area = `M ${xOf(series[0].day).toFixed(1)},${y(0)} L ` + series.map(p => `${xOf(p.day).toFixed(1)},${y(p.total).toFixed(1)}`).join(' L ') + ` L ${xOf(series[series.length - 1].day).toFixed(1)},${y(0)} Z`;
+  const dots = (marks || []).map(m => m && `<circle cx="${xOf(m.day)}" cy="${y(m.total)}" r="5" fill="var(--pink)" stroke="var(--card)" stroke-width="2"/>`).join('');
+  const labs = [`<text x="${xOf(series[0].day)}" y="${h - 6}" text-anchor="start">Today</text>`, `<text x="${xOf(series[series.length - 1].day)}" y="${h - 6}" text-anchor="end">1 year</text>`].join('');
+  return svg(w, h, `${grid}<path d="${area}" fill="var(--save)" fill-opacity="0.25"/><polyline points="${line}" fill="none" stroke="var(--save)" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>${dots}${labs}`, 'What your money could grow to');
+}
+
+// ---------- screens ----------
+function viewHome() {
+  const kids = kidList().map(k => `<button class="kid-pick" data-act="pickKid" data-k="${k.id}" style="--c:${k.color}">${avatar(k, 'xl')}<b>${k.name}</b><small>Tap to open my bank</small></button>`).join('');
+  return `<main class="home"><header class="brand"><div class="logo">🐷</div><h1>${BRAND}</h1><p>A family bank just for you</p></header>
+  <h2 class="ask">Who's banking today?</h2><div class="kid-picks">${kids}</div>
+  <button class="grownups" data-act="parentLogin">🔒 Grown-ups</button>
+  <button class="grownups" data-act="openBoard">Family board</button>
+  ${isReal() ? (kidList().length ? '' : `<p class="info">${profiles ? 'No kids yet — a grown-up can add them after signing in.' : 'Connecting to your family bank…'}</p>`) + '<p class="fine">Our family bank · money is tracked by Mom and Dad, not a real bank.</p>'
+    : `<aside class="hint"><b>Demo hint</b><span>Cora PIN <code>1111</code> · Amelia PIN <code>2222</code> · Grown-ups passcode <code>0000</code></span></aside>
+  <p class="fine">Pretend money — no real bank. Demo data only.</p>`}</main>`;
+}
+function appleButton(label) {
+  const ready = !!APPLE_CLIENT_ID;
+  return `<button class="btn apple wide" data-act="appleSignIn"${ready && !ui.busy ? '' : ' disabled'} aria-label="${esc(label)}"><span class="apple-logo" aria-hidden="true"></span>${ready ? esc(label) : 'Sign in with Apple — setup pending'}</button>
+  ${ready ? '' : '<p class="fine">Apple sign-in turns on once the Apple Developer setup is finished.</p>'}
+  ${googleBlock()}
+  ${apiFeatures.devAuth ? `<form data-form="devAuth" class="form dev-auth"><label>Local test sign-in <small>(DEV only)</small></label><input name="email" type="email" placeholder="parent@example.test" required><input name="name" placeholder="First name"><p class="form-err" role="alert"></p><button class="btn wide" type="submit">Dev sign-in</button></form>` : ''}`;
+}
+function googleBlock() {
+  if (!GOOGLE_CLIENT_ID) return `<button class="btn google wide" disabled aria-label="Continue with Google (setup pending)"><span class="g-mark" aria-hidden="true">G</span>Continue with Google — setup pending</button>`;
+  return `<div id="g-btn" class="g-btn" aria-label="Continue with Google"></div>${ui.busy ? '<p class="fine">Signing in…</p>' : ''}`;
+}
+let googleLoading = null, googleInit = false;
+function loadGoogleJs() {
+  if (window.google && window.google.accounts && window.google.accounts.id) return Promise.resolve();
+  if (googleLoading) return googleLoading;
+  googleLoading = new Promise((ok, bad) => {
+    const s = document.createElement('script'); s.src = 'https://accounts.google.com/gsi/client'; s.async = true;
+    s.onload = () => ok(); s.onerror = () => { googleLoading = null; bad(new Error('Could not load Google sign-in.')); };
+    document.head.appendChild(s);
+  });
+  return googleLoading;
+}
+async function drawGoogleButton() {
+  const el = document.getElementById('g-btn');
+  if (!el || !GOOGLE_CLIENT_ID || el.dataset.drawn) return;
+  el.dataset.drawn = '1';
+  try {
+    await loadGoogleJs();
+    if (!googleInit) {
+      window.google.accounts.id.initialize({ client_id: GOOGLE_CLIENT_ID, callback: onGoogleCredential, ux_mode: 'popup', auto_select: false });
+      googleInit = true;
+    }
+    const live = document.getElementById('g-btn'); if (!live) return;
+    window.google.accounts.id.renderButton(live, { type: 'standard', theme: 'outline', size: 'large', text: 'continue_with', shape: 'pill', width: Math.min(340, Math.max(220, live.clientWidth || 300)) });
+  } catch (e) { el.dataset.drawn = ''; el.innerHTML = '<p class="fine">Google sign-in could not load. Check the Wi-Fi.</p>'; }
+}
+async function onGoogleCredential(resp) {
+  if (!resp || !resp.credential || ui.busy) return;
+  ui.busy = true; render();
+  try {
+    const res = await apiCall('authOidc', { args: { provider: 'google', idToken: resp.credential } });
+    await afterParentAuth(res);
+  } catch (e) { toast(e.message || 'Google sign-in did not finish.', true); }
+  finally { ui.busy = false; }
+  render();
+}
+function viewWelcome() {
+  const inviteCard = ui.invite ? `<section class="card setup invite-card"><h3>💌 You're invited</h3>
+    <p class="muted">Someone in your family invited you to help run your family's Piggy Bank. Sign in with Apple or Google to join. Invite code <code>${esc(ui.invite)}</code>.</p>
+    ${appleButton('Sign in with Apple to join')}</section>` : '';
+  const grown = ui.invite ? '' : `<section class="card setup"><h3>👋 Grown-ups</h3>
+    <p class="muted">Sign in with Apple or Google. The first time, you'll name your family bank and add your kids.</p>
+    ${appleButton('Sign in with Apple')}</section>`;
+  const pairCard = `<section class="card setup"><h3>📱 Kid's phone or iPad</h3>
+    <p class="muted">A grown-up opens Settings → <b>Set up a kid's device</b>. Scan that QR code, or type the 8-digit number.</p>
+    <button class="btn primary wide" data-act="scanDevice"${ui.busy ? ' disabled' : ''}>📷 Scan a QR code</button>
+    <form data-form="pairCode" class="form" style="margin-top:12px">
+      <label>Or type the 8-digit code</label>
+      <input name="short" inputmode="numeric" autocomplete="one-time-code" maxlength="9" pattern="[0-9 ]{8,9}" placeholder="1234 5678" ${ui.busy ? 'disabled' : ''}>
+      <p class="form-err" role="alert"></p>
+      <button class="btn wide" type="submit"${ui.busy ? ' disabled' : ''}>${ui.busy ? 'Connecting…' : 'Connect with this code'}</button>
+    </form></section>`;
+  return `<main class="home welcome"><header class="brand"><div class="logo">🐷</div><h1>${BRAND}</h1><p>A family bank just for you</p></header>
+  ${inviteCard}${grown}${ui.invite ? '' : pairCard}
+  <section class="card"><h3>🧪 Just looking?</h3><p class="muted">Play with pretend money. Nothing you do here touches the real bank.</p><button class="btn wide" data-act="useDemo">Try the demo</button></section></main>`;
+}
+function viewParentSignIn() {
+  return `<main class="home welcome"><button class="back" data-act="home">‹ Back</button>
+  <div class="avatar xl" style="--c:#8f7cff;margin:8px auto">🔒</div><h2 class="ask">Grown-ups only</h2>
+  <section class="card setup"><p class="muted">Sign in the way you did before for ${esc(ui.familyName || 'your family bank')}.</p>${appleButton('Sign in with Apple')}</section></main>`;
+}
+async function linkApple() {
+  const got = await getAppleSignIn(); if (!got) return;
+  const res = await api('linkIdentity', { args: { provider: 'apple', idToken: got.idToken } });
+  ui.identities = res.result.providers; toast('Apple is linked ✓');
+}
+async function loadIdentities() {
+  try { ui.identities = (await api('listIdentities')).result.providers; if (ui.screen === 'parent' && ui.ptab === 'settings') render(); } catch (e) {}
+}
+const KID_COLORS = ['#ff7eb6', '#ff9f4a', '#ffc94a', '#5cc98a', '#4ab8ff', '#8f7cff', '#c77dff', '#ff6b6b'];
+function kidForm(k, opts = {}) {
+  const emoji = (k && k.emoji) || KID_EMOJIS[(kidList().length) % KID_EMOJIS.length];
+  const color = (k && k.color) || KID_COLORS[kidList().length % KID_COLORS.length];
+  return `<form data-form="${opts.form || 'addKid'}" class="form kid-form">${k ? `<input type="hidden" name="kid" value="${esc(k.id)}">` : ''}
+    <label>Name</label><input name="name" maxlength="24" autocomplete="off" autocapitalize="words" placeholder="First name" value="${esc((k && k.name) || '')}" required>
+    <label>Picture</label><div class="pick-emojis">${KID_EMOJIS.map(e => `<label class="emoji-opt"><input type="radio" name="emoji" value="${e}" ${e === emoji ? 'checked' : ''}><span>${e}</span></label>`).join('')}</div>
+    <label>Color</label><div class="color-row">${KID_COLORS.map(c => `<label class="color-opt" style="--c:${c}"><input type="radio" name="color" value="${c}" ${c === color ? 'checked' : ''} aria-label="Color ${c}"><span></span></label>`).join('')}</div>
+    <label>${k ? 'New 4-number PIN <small>(leave blank to keep it)</small>' : 'Secret 4-number PIN'}</label>
+    <input name="pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="new-password" placeholder="••••" ${k ? '' : 'required'}>
+    <input name="pin2" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="new-password" placeholder="Type it again" ${k ? '' : 'required'}>
+    <p class="form-err" role="alert"></p>
+    <button class="btn primary wide" type="submit"${ui.busy ? ' disabled' : ''}>${k ? 'Save changes' : (opts.cta || 'Add kid')}</button>
+    ${k ? '' : '<p class="fine">Starts at $0. Weekly allowance begins on the next allowance day.</p>'}</form>`;
+}
+function inviteBlock(rec) {
+  if (!rec) return `<p class="muted">Making an invite…</p>`;
+  const link = appUrl() + '?invite=' + encodeURIComponent(rec.code);
+  return `<div class="invite-box"><p class="muted">On your spouse's iPhone, open this link (or scan the QR), then sign in.</p>
+    <div class="pair-qr" id="invite-qr" data-link="${esc(link)}" role="img" aria-label="QR code for the invite link"></div>
+    <p class="muted">Invite code</p><div class="pair-short">${esc(rec.code)}</div>
+    ${apiFeatures.emailInvites ? `<form data-form="sendInvite" class="form email-invite"><label>Or email it from Centsible Kids</label>
+      <input name="email" type="email" inputmode="email" autocomplete="off" autocapitalize="off" placeholder="their@email.com" required>
+      <input name="name" maxlength="40" autocomplete="off" placeholder="Their first name (optional)">
+      <p class="form-err" role="alert"></p><button class="btn wide" type="submit">✉️ Send invite</button></form><p class="fine">— or share it yourself —</p>` : ''}
+    <div class="actions"><button class="btn primary" data-act="shareInvite" data-link="${esc(link)}">📤 Share link</button><button class="btn" data-act="copyInvite" data-link="${esc(link)}">📋 Copy link</button></div>
+    <p class="fine">Works once, for 14 days. It does not include anyone's PIN.</p></div>`;
+}
+function viewSetup() {
+  const step = ui.setupStep || 'family';
+  const steps = ['family', 'kids', 'invite'];
+  const dots = `<ol class="steps">${steps.map((s, i) => `<li class="${s === step ? 'on' : steps.indexOf(step) > i || step === 'done' ? 'done' : ''}">${i + 1}</li>`).join('')}</ol>`;
+  let body = '';
+  if (step === 'family') {
+    const nm = (ui.signup && ui.signup.name) || '';
+    body = `<h2>Name your family bank</h2><p class="sub">This is just for your family. You can change your settings later.</p>
+    <section class="card"><form data-form="createFamily" class="form">
+      <label>Family bank name</label><input name="name" maxlength="40" placeholder="Our Family Bank" required>
+      <label>Your first name <small>(what the kids call you is fine)</small></label><input name="parentName" maxlength="40" value="${esc(nm.split(' ')[0] || '')}" placeholder="Dad" required>
+      <p class="form-err" role="alert"></p><button class="btn primary wide" type="submit"${ui.busy ? ' disabled' : ''}>${ui.busy ? 'Creating…' : 'Create our bank'}</button></form></section>`;
+  } else if (step === 'kids') {
+    const list = kidList().map(k => `<li class="kid-row">${avatar(k)}<b>${esc(k.name)}</b><button class="link" data-act="editKidSheet" data-k="${esc(k.id)}">Edit</button></li>`).join('');
+    body = `<h2>Add your kids</h2><p class="sub">Each kid gets a picture, a color, and a secret 4-number PIN.</p>
+    ${list ? `<section class="card"><ul class="kid-list">${list}</ul></section>` : ''}
+    <section class="card"><h3>${kidList().length ? 'Add another kid' : 'First kid'}</h3>${kidForm(null)}</section>
+    <button class="btn ${kidList().length ? 'primary' : ''} wide" data-act="setupNext" data-to="invite"${kidList().length ? '' : ' disabled'}>Next: invite your spouse →</button>`;
+  } else if (step === 'invite') {
+    body = `<h2>Invite your spouse</h2><p class="sub">They'll sign in with their own Apple or Google account and see the same family bank.</p>
+    <section class="card">${inviteBlock(ui.inviteRec)}</section>
+    <button class="btn primary wide" data-act="setupNext" data-to="done">Done</button><button class="link wide-link" data-act="setupNext" data-to="done">Skip for now</button>`;
+  } else {
+    body = `<div class="logo big-logo">🎉</div><h2>Your family bank is ready</h2>
+    <section class="card"><ul class="summary"><li>${plural(kidList().length, 'kid')} added: ${kidList().map(k => esc(k.emoji + ' ' + k.name)).join(', ') || '—'}</li>
+    <li>Next: on each kid's iPad, open Piggy Bank and scan the code from <b>Settings → Set up a kid's device</b>.</li></ul></section>
+    <button class="btn primary wide" data-act="setupFinish">Go to the family bank</button>`;
+  }
+  return `<main class="setup-wizard">${step !== 'done' ? dots : ''}${body}</main>`;
+}
+function viewPin() {
+  const k = S.kids[ui.kid];
+  return `<main class="pin"><button class="back" data-act="home">‹ Back</button>${avatar(k, 'xl')}<h2>Hi ${k.name}!</h2><p class="sub">Type your secret 4-number PIN</p>${keypad()}${isReal() ? '' : `<p class="fine">Demo PIN for ${k.name}: <code>${k.pin}</code></p>`}</main>`;
+}
+function viewParentCode() {
+  if (isReal()) { const p = ui.parentPick || {}; const n = pinExpected(); const sub = n ? `Type your ${n}-number passcode` : 'Type your passcode (6 or more numbers), then OK'; return `<main class="pin"><button class="back" data-act="home">‹ Back</button><div class="avatar xl" style="--c:#8f7cff">${p.emoji || '🔒'}</div><h2>Hi ${esc(p.name)}</h2><p class="sub">${sub}</p>${keypad()}</main>`; }
+  return `<main class="pin"><button class="back" data-act="home">‹ Back</button><div class="avatar xl" style="--c:#8f7cff">🔒</div><h2>Grown-ups only</h2><p class="sub">Enter the parent passcode</p>${keypad()}<p class="fine">Demo passcode: <code>${S.parentCode}</code></p></main>`;
+}
+function viewParentWho() {
+  const ps = S.parents.map(p => `<button class="kid-pick" data-act="pickParent" data-p="${p.id}" style="--c:#8f7cff"><span class="avatar xl" style="--c:#8f7cff">${p.emoji}</span><b>${p.name}</b><small>Sign in as ${p.name}</small></button>`).join('');
+  return `<main class="home"><button class="back" data-act="home">‹ Back</button><h2 class="ask">Who's signing in?</h2><div class="kid-picks">${ps}</div></main>`;
+}
+
+function viewPair() {
+  const p = ui.pair || {};
+  const sec = Math.max(0, Math.ceil(((p.exp || 0) - Date.now()) / 1000));
+  const mm = Math.floor(sec / 60), ss = String(sec % 60).padStart(2, '0');
+  return `<main class="pair-screen"><button class="back" data-act="backSettings">‹ Settings</button>
+    <h2>Set up a kid's device</h2>
+    <p class="sub">On the kid's iPad or phone, open Piggy Bank and tap <b>Scan a QR code</b> (or use the Camera app), or type the number below. Kids then log in there with their PIN.</p>
+    ${!isReal() ? '<p class="demo-note">Demo — this practice code will not connect a real device.</p>' : ''}
+    <div class="pair-qr${sec ? '' : ' expired'}" id="pair-qr" role="img" aria-label="QR code for adding a device"></div>
+    <p class="muted">Or type this code</p>
+    <div class="pair-short" id="pair-short">${esc(fmtShort(p.short))}</div>
+    <p class="pair-timer" id="pair-left">${sec ? 'Expires in ' + mm + ':' + ss : 'This code expired'}</p>
+    <button class="btn wide" data-act="refreshPair"${ui.busy ? ' disabled' : ''}>⟳ Refresh</button>
+    <p class="fine">The code works for 5 minutes and only once. It does not include anyone’s PIN.</p>
+  </main>`;
+}
+function viewScan() {
+  return `<main class="pair-screen scan"><button class="back" data-act="setupDevice">‹ Back</button>
+    <h2>Scan a setup code</h2>
+    <p class="sub">Point this camera at the QR code on the grown-up’s device.</p>
+    <div class="scan-box"><video id="pair-video" playsinline autoplay muted></video></div>
+    <p class="fine" id="scan-note">If the camera doesn’t open, type the 8-digit code instead.</p>
+    <form data-form="pairCode" class="form">
+      <label>8-digit code</label>
+      <input name="short" inputmode="numeric" autocomplete="one-time-code" maxlength="9" pattern="[0-9 ]{8,9}" placeholder="1234 5678" ${ui.busy ? 'disabled' : ''}>
+      <p class="form-err" role="alert"></p>
+      <button class="btn primary wide" type="submit"${ui.busy ? ' disabled' : ''}>${ui.busy ? 'Connecting…' : 'Connect with this code'}</button>
+    </form>
+  </main>`;
+}
+function kidTabs(k) {
+  const tabs = [['home', '🏠', 'Home'], ['spend', '💸', 'Spend'], ['save', '🐷', 'Save'], ['give', '💛', 'Give'], ['grow', '🌱', 'Grow'], ['stmts', '📄', 'Stmt']];
+  const waiting = E.waitingMoves(S, k.id).filter(m => E.moveReady(S, m)).length;
+  if (S.settings.giveOn === false) tabs.splice(3, 1);
+  return `<nav class="tabs">${tabs.map(([id, ic, l]) => `<button class="${ui.tab === id ? 'on' : ''}" data-act="tab" data-t="${id}"><span>${ic}</span>${l}${id === 'save' && waiting ? '<em class="badge">!</em>' : ''}</button>`).join('')}</nav>`;
+}
+function kidShell(inner) {
+  const k = S.kids[ui.kid];
+  return `<div class="shell kid" style="--c:${k.color}"><header class="top"><button class="avatar-btn" data-act="pickEmoji" aria-label="Change my picture">${avatar(k)}</button><div><b>Hi ${k.name}!</b><small>${fmtDayLong(S.today)}</small></div><button class="pill tour-btn" data-act="startTour" data-id="kid" aria-label="Take the tour">❓</button><button class="pill" data-act="home">${ui.boardMode || kitchenOn() ? 'Done' : 'Log out'}</button></header>
+  <div class="content">${inner}</div>
+  ${kidTabs(k)}</div>`;
+}
+
+function kidHome(k) {
+  const peek = parentPeek();
+  const sp = bal(k.id, 'spend'), sv = bal(k.id, 'save');
+  const ready = E.waitingMoves(S, k.id).filter(m => E.moveReady(S, m));
+  const split = E.allowanceSplit(S, k.id), nd = E.nextAllowanceDay(S);
+  const give = E.giveSplit(S, k.id);
+  const gifts = (peek ? E.giftEnvelopes(S, k.id) : E.visibleEnvelopes(S, k.id)).filter(e => e.kind === 'gift' && E.envBalance(S, e.id) > 0);
+  const hidden = peek ? (S.envelopes || []).filter(e => e.kind === 'gift' && e.forKid === k.id && e.kid !== k.id && E.envBalance(S, e.id) > 0) : [];
+  const earned = E.interestEarned(S, k.id);
+  const note = ready.length ? `<p class="quiet-note">${peek ? k.name + "'s wait is over — " + k.name + " can move money to Spend." : "Your wait is over — you can move money to Spend."} <button type="button" class="link" data-act="tab" data-t="save">Take a look</button></p>` : '';
+  const giftCard = gifts.length ? `<button class="bucket giftb wide" data-act="tab" data-t="give"><span class="b-ic">🎁</span><span class="b-copy"><small>${esc(gifts[0].title)}</small><em>${peek ? 'a surprise ' + k.name + " is holding" : "a surprise you're holding"}</em></span><div class="num">${fmt(gifts.reduce((a, e) => a + E.envBalance(S, e.id), 0))}</div></button>` : '';
+  const surprise = hidden.map(e => `<button class="bucket giftb wide" data-act="tab" data-t="give"><span class="b-ic">🎁</span><span class="b-copy"><small>${esc(e.title)}</small><em>${esc(S.kids[e.kid].name)} is holding this as a surprise — ${esc(k.name)} doesn't see it</em></span><div class="num">${fmt(E.envBalance(S, e.id))}</div></button>`).join('');
+  const splitCtl = peek ? '' : `<p class="split-say">How it splits<small> Tap + for more Save, − for more Spend</small></p>
+   <div class="split"><button class="round" data-act="split" data-d="-10" aria-label="Less to Save">−</button><div class="split-bar"><i style="width:${k.savePct}%"></i></div><button class="round" data-act="split" data-d="10" aria-label="More to Save">+</button></div>`;
+  return `${peek ? '' : note}
+  <section class="total" data-tour="k-total"><small>${peek ? esc(k.name) + "'s money" : 'All my money'}</small><div class="big">${fmt(sp + sv)}</div>${earned ? `<p class="quiet">includes ${fmt(earned)} interest</p>` : ''}</section>
+  ${kidChoresCard(k, peek)}
+  <button class="bucket save wide" data-act="tab" data-t="save" data-tour="k-save"><span class="b-ic">🐷</span><span class="b-copy"><small>Save</small><em>for later</em></span><div class="num">${fmt(sv)}</div></button>
+  <div class="grid2">
+   <button class="bucket spend" data-act="tab" data-t="spend" data-tour="k-spend"><span class="b-ic">💸</span><small>Spend</small><div class="num">${fmt(sp)}</div><em>for things I want now</em></button>
+   ${S.settings.giveOn === false ? '' : `<button class="bucket giveb" data-tour="k-give" data-act="tab" data-t="give"><span class="b-ic">💛</span><small>Give</small><div class="num">${fmt(give.total)}</div><em>for helping others</em></button>`}
+  </div>
+  ${giftCard}${surprise}
+  ${peek ? pKidTools(k) : ''}
+  <section class="card" data-tour="k-allow"><div class="card-h"><b>💵 ${peek ? 'Weekly allowance' : 'My weekly allowance'}</b></div>
+   <p class="muted">${fmt(E.allowanceFor(S, k.id))} every ${E.DOWS[S.settings.allowanceDow]}. Next one: <b>${fmtDay(nd)}</b> (${dayWord(nd - S.today)})</p>
+   ${splitCtl}
+   <div class="split-nums"><span class="sp">💸 Spend <b>${fmt(split.spend)}</b></span><span class="sv">🐷 Save <b>${fmt(split.save)}</b></span></div></section>
+  <button class="card grow-jump" data-act="tab" data-t="grow" data-tour="k-grow"><div class="card-h"><b>🔮 ${peek ? 'What will ' + esc(k.name) + "'s money grow to?" : 'What will my money grow to?'}</b></div><p class="muted">See charts and a peek at 3, 6, and 12 months from now.</p></button>
+  <section class="card"><div class="card-h"><b>Latest</b></div>${txList(kidTxs(k.id), 'home-' + k.id)}</section>`;
+}
+function kidSpend(k) {
+  const sp = bal(k.id, 'spend'), reqs = S.requests.filter(r => r.kid === k.id).sort((a, b) => (a.status === 'pending' ? -1 : 0) - (b.status === 'pending' ? -1 : 0) || b.id - a.id).slice(0, 6);
+  const rr = reqs.map(r => `<li class="req ${r.status}"><span class="tx-ic">${r.status === 'pending' ? '⏳' : r.status === 'approved' ? '✅' : '💛'}</span><div class="tx-m"><b>${esc(r.what)}</b><small>${r.status === 'pending' ? 'Waiting for a grown-up' : r.status === 'approved' ? 'Approved by ' + esc(r.decidedBy) : 'Not this time' + (r.note ? ' — ' + esc(r.note) : '')} · ${fmtDayShort(r.day)}</small></div><span class="amt">${fmt(r.cents)}</span></li>`).join('');
+  const peek = parentPeek();
+  return `<section class="hero spend"><small>💸 Spend</small><div class="big">${fmt(sp)}</div></section>
+  ${peek ? '' : '<div class="actions"><button class="btn primary" data-act="askSpend">🛍️ Can I spend…?</button><button class="btn" data-act="toSave">🐷 Move to Save</button></div>'}
+  <section class="card"><div class="card-h"><b>${peek ? 'Spend requests' : 'My requests'}</b></div><ul class="txs">${rr || `<li class="empty">${peek ? 'None yet' : 'No requests yet — ask for something!'}</li>`}</ul></section>
+  <section class="card"><div class="card-h"><b>Spend history</b></div>${txList(kidTxs(k.id, 'spend'), 'spend-' + k.id)}</section>`;
+}
+function kidSave(k) {
+  const sv = bal(k.id, 'save'), moves = E.waitingMoves(S, k.id);
+  const peek = parentPeek();
+  const goals = S.goals.filter(g => g.kid === k.id).map(g => { const pct = Math.min(100, Math.floor(sv * 100 / g.cents)), done = sv >= g.cents; return `<li class="goal ${done ? 'done' : ''}"><span class="g-ic">${g.emoji}</span><div class="g-m"><div class="g-top"><b>${esc(g.name)}</b><span>${fmt(Math.min(sv, g.cents))} of ${fmt(g.cents)}</span></div><div class="bar"><i style="width:${pct}%"></i></div><small>${done ? '🎉 You have enough!' : fmt(g.cents - sv) + ' to go'}</small></div>${peek ? '' : `<button class="x" data-act="delGoal" data-g="${g.id}" aria-label="Remove goal">×</button>`}</li>`; }).join('');
+  const mv = moves.map(m => { const ready = E.moveReady(S, m), left = E.moveDaysLeft(S, m), total = S.settings.coolingDays, pct = Math.floor((total - left) * 100 / total);
+    return ready ? `<li class="move ready"><div class="m-top"><b>${peek ? 'Ready — waiting for ' + k.name + ' to confirm ' + fmt(m.cents) + ' to Spend' : '🎉 Ready! Move ' + fmt(m.cents) + ' to Spend?'}</b><small>${peek ? 'Asked' : 'You asked'} on ${fmtDayShort(m.startDay)}. It kept earning interest while it waited.</small></div>${peek ? '' : '<div class="actions"><button class="btn primary" data-act="confirmMove" data-m="' + m.id + '">Yes, move it</button><button class="btn" data-act="cancelMove" data-m="' + m.id + '">Keep it saved</button></div>'}</li>`
+      : `<li class="move"><div class="m-top"><b>⏳ ${fmt(m.cents)} on its way to Spend</b><span class="count"><b>${left}</b> ${left === 1 ? 'day' : 'days'} to go</span></div><div class="bar"><i style="width:${pct}%"></i></div><small>Ready on ${fmtDay(m.readyDay)}. It stays in Save and keeps earning until then.</small>${peek ? '' : `<button class="link" data-act="cancelMove" data-m="${m.id}">Never mind, cancel</button>`}</li>`; }).join('');
+  const earned = E.interestEarned(S, k.id, 'save');
+  return `<section class="hero save" data-tour="k-savehero"><small>🐷 Save</small><div class="big">${fmt(sv)}</div>${earned ? `<p class="quiet">Interest so far ${fmt(earned)}</p>` : ''}</section>
+  <section class="card"><div class="card-h"><b>🎯 ${peek ? 'Goals' : 'My goals'}</b>${peek ? '' : '<button class="pill" data-act="newGoal">+ New goal</button>'}</div><ul class="goals">${goals || `<li class="empty">${peek ? 'No goals yet' : 'Pick something to save for!'}</li>`}</ul></section>
+  ${moves.length ? `<section class="card"><div class="card-h"><b>Moving money out</b></div><ul class="moves">${mv}</ul></section>` : ''}
+  ${peek ? '' : `<div class="actions"><button class="btn primary" data-act="askMove" ${E.movableSave(S, k.id) <= 0 ? 'disabled' : ''}>⏳ Ask to move to Spend</button></div>
+  ${S.settings.lockupOn === false || !S.settings.coolingDays ? '<p class="fine">You can move money from Save to Spend any time.</p>' : `<p class="fine" data-tour="k-lockup">Taking money out of Save needs a ${S.settings.coolingDays}-day wait so we don't buy on impulse. After the wait, you decide: move it or keep saving.</p>`}`}
+  <section class="card"><div class="card-h"><b>Save history</b></div>${txList(kidTxs(k.id, 'save'), 'save-' + k.id)}</section>`;
+}
+
+
+function kidGive(k) {
+  const give = E.giveSplit(S, k.id);
+  const peek = parentPeek();
+  const gifts = (peek ? E.giftEnvelopes(S, k.id) : E.visibleEnvelopes(S, k.id)).filter(e => e.kind === 'gift');
+  const hidden = peek ? (S.envelopes || []).filter(e => e.kind === 'gift' && e.forKid === k.id && e.kid !== k.id) : [];
+  const used = E.matchUsedInMonth(S, k.id, S.today);
+  const cap = S.settings.matchCapCents || 0;
+  const ratio = matchLabel();
+  const dons = (S.donations || []).filter(d => d.kid === k.id).sort((a, b) => (a.status === 'pending' ? -1 : 0) - (b.status === 'pending' ? -1 : 0) || b.id - a.id);
+  const giftCards = gifts.map(e => {
+    const left = E.envBalance(S, e.id);
+    return `<li class="env-card"><div class="m-top"><b>🎁 ${esc(e.title)}</b><span class="amt">${fmt(left)}</span></div><small>${esc(e.occasion)} · a surprise — don't tell ${esc(S.kids[e.forKid].name)}!</small>
+      ${left > 0 ? (peek ? `<small class="muted">A surprise ${k.name} is holding for ${esc(S.kids[e.forKid].name)}</small>` : `<button class="btn primary small" data-act="askGift" data-e="${e.id}">Ask to spend this on a gift for ${esc(S.kids[e.forKid].name)}</button>`) : '<small class="muted">All used up</small>'}</li>`;
+  }).join('');
+  const cards = E.visibleCharities(S).map(c => { const ch = E.enrichCharity(c) || c; return `<button class="charity-card" data-act="openCharity" data-id="${esc(ch.id)}"><span class="g-ic">${ch.emoji}</span><b>${esc(ch.name)}</b>${ch.cause ? `<em class="cause-tag">${esc(ch.cause)}</em>` : ''}<small>${esc(ch.blurb)}</small></button>`; }).join('');
+  const donLi = dons.map(d => {
+    const capn = E.donationCaption(d, d.donatedBy || 'a grown-up');
+    if (d.status === 'pending') return `<li class="move"><div class="m-top"><b>${d.charityEmoji} ${esc(d.charityName)}</b><span class="amt">${fmt(d.cents + d.matchCents)}</span></div><small>${esc(capn)} · waiting for a grown-up to say yes</small></li>`;
+    if (d.status === 'donated' && d.payoutId) return `<li class="tx delivered"><span class="tx-ic">💛</span><div class="tx-m"><b>${esc(d.charityName)} <span class="donated-badge">Donated</span></b><small>Your gift was delivered 💛 · ${esc(capn)} · ${fmtDayShort(d.paidDay || d.donatedDay || d.day)}</small></div><span class="amt">${fmt(d.cents + (d.matchCents || 0))}</span></li>`;
+    if (d.status === 'donated') return `<li class="tx"><span class="tx-ic">⏳</span><div class="tx-m"><b>${esc(d.charityName)}</b><small>A grown-up said yes — your gift is on its way · ${esc(capn)}</small></div><span class="amt">${fmt(d.cents + (d.matchCents || 0))}</span></li>`;
+    return `<li class="tx"><span class="tx-ic">${d.status === 'donated' ? '✅' : '💛'}</span><div class="tx-m"><b>${esc(d.charityName)}</b><small>${d.status === 'donated' ? esc(capn) : 'Cancelled'} · ${fmtDayShort(d.donatedDay || d.day)}</small></div><span class="amt">${fmt(d.cents + (d.matchCents || 0))}</span></li>`;
+  }).join('');
+  const matchSay = (S.settings.matchBps || 0) === 0
+    ? 'Grown-ups are not matching donations right now.'
+    : `Grown-ups match what <b>you</b> give from your own money at <b>${ratio}</b>${cap ? ` (up to ${fmt(cap)} per month — ${fmt(Math.max(0, cap - used))} left this month)` : ''}. Money they already put in Give is not matched again.`;
+  const hiddenCards = hidden.map(e => {
+    const left = E.envBalance(S, e.id);
+    return `<li class="env-card"><div class="m-top"><b>🎁 ${esc(e.title)}</b><span class="amt">${fmt(left)}</span></div><small>${esc(e.occasion)} · ${esc(S.kids[e.kid].name)} is holding this as a surprise — ${esc(k.name)} doesn't see it</small></li>`;
+  }).join('');
+  const fresh = dons.filter(d => d.payoutId && S.today - (d.paidDay || 0) <= 14);
+  const deliveredNote = fresh.length ? `<p class="delivered-note" role="status">🎉 Your gift was delivered 💛 <span>${fresh.map(d => esc(d.charityName) + ' · ' + fmt(d.cents + (d.matchCents || 0))).join(' · ')}</span></p>` : '';
+  return `${deliveredNote}<section class="hero giveh"><small>💛 Give</small><div class="big">${fmt(give.total)}</div><p>${peek ? esc(k.name) + ' put in' : 'You put in'} <b>${fmt(give.fromKid)}</b> · family put in <b>${fmt(give.fromParent)}</b> · doesn't earn interest</p></section>
+  <p class="est">${matchSay}</p>
+  ${peek ? '' : `<div class="actions"><button class="btn" data-act="toGive" data-from="spend" ${bal(k.id, 'spend') <= 0 ? 'disabled' : ''}>Move from Spend</button><button class="btn" data-act="toGive" data-from="save" ${E.movableSave(S, k.id) <= 0 ? 'disabled' : ''}>Move from Save</button></div>
+  <p class="fine">You can also give straight from Spend or Save when you pick a place${S.settings.lockupOn !== false && S.settings.coolingDays && S.settings.giveFromSaveExempt === false ? '. Save has a ' + S.settings.coolingDays + '-day wait first, even for giving.' : ' — Save does not have a wait when it\'s for giving.'}</p>`}
+  ${gifts.length ? `<section class="card"><div class="card-h"><b>🎁 ${peek ? 'Gift envelopes ' + k.name + ' is holding' : "Gift envelopes I'm holding"}</b></div><ul class="envs">${giftCards}</ul></section>` : ''}
+  ${hiddenCards ? `<section class="card"><div class="card-h"><b>🎁 Surprises for ${esc(k.name)}</b></div><p class="muted">${k.name} can't see these.</p><ul class="envs">${hiddenCards}</ul></section>` : ''}
+  <section class="card" data-tour="k-charities"><div class="card-h"><b>Pick a place to give</b></div>
+    <p class="muted">Tap a card to learn what they do, then give from Spend, Save, or your Give envelope.</p>
+    <div class="charity-grid">${cards || '<p class="empty">A grown-up needs to add places to give in settings.</p>'}</div>
+    <ul class="txs" style="margin-top:12px">${donLi || '<li class="empty">You haven\'t picked a donation yet</li>'}</ul>
+  </section>
+  <section class="card"><div class="card-h"><b>Give history</b></div>${txList(kidTxs(k.id, 'give').concat(kidTxs(k.id, 'gift')).sort((a, b) => b.day - a.day || b.id - a.id), 'give-' + k.id)}</section>`;
+}
+
+function kidCharityDetail(k) {
+  const raw = (S.charities || []).find(c => String(c.id) === String(ui.charity));
+  const ch = E.enrichCharity(raw);
+  if (!ch) return kidGive(k);
+  const impacts = (ch.impacts || []).slice(0, 4).map(t => `<li>${esc(t)}</li>`).join('');
+  const host = (() => { try { return new URL(ch.url).host.replace(/^www\./, ''); } catch (e) { return ''; } })();
+  return `<button class="back inline" data-act="backGive">‹ All places to give</button>
+    <section class="charity-hero">
+      <div class="charity-emo" aria-hidden="true">${ch.emoji}</div>
+      <h2>${esc(ch.name)}</h2>
+      ${ch.cause ? `<p class="cause-tag">${esc(ch.cause)}</p>` : ''}
+      <p class="lead">${esc(ch.blurb)}</p>
+    </section>
+    ${impacts ? `<section class="card"><div class="card-h"><b>What your money can do</b></div><ul class="impact">${impacts}</ul><p class="fine">These are things ${esc(ch.name)} publishes about its work.</p></section>` : ''}
+    ${parentPeek() ? '' : `<button class="btn primary wide" data-act="startDonate" data-id="${esc(ch.id)}">💛 Give</button>`}
+    ${ch.url ? `<p class="fine">A grown-up can read more on the official site${host ? ` (${esc(host)})` : ''}. <button type="button" class="link" data-act="openCharitySite" data-url="${esc(ch.url)}">Open site</button></p>` : ''}`;
+}
+function weeklySaveFor(k) {
+  const cap = S.settings.allowanceCents;
+  const v = ui.weeklySave == null ? E.allowanceSplit(S, k.id).save : ui.weeklySave;
+  return Math.max(0, Math.min(cap, v));
+}
+function projInner(k) {
+  const contribute = ui.projMode === 'save';
+  const wSave = weeklySaveFor(k);
+  const p = E.project(S, k.id, { months: 12, contribute, weeklySaveCents: contribute ? wSave : 0 });
+  const cells = [3, 6, 12].map(n => {
+    const h = p.horizons[n], grown = h.total - p.start.total;
+    const label = n === 12 ? '1 year' : n + ' months';
+    return `<div class="hcell"><small>In ${label}</small><b>${fmt(h.total)}</b><em>${grown >= 0 ? '+' : ''}${fmt(grown)}</em></div>`;
+  }).join('');
+  const year = p.horizons[12];
+  const peek = parentPeek(), who = peek ? k.name : 'you', yours = peek ? k.name + "'s" : 'your';
+  const cap = contribute
+    ? `If ${who} keep${peek ? 's' : ''} putting <b>${fmt(wSave)} in Save</b> and <b>${fmt(S.settings.allowanceCents - wSave)} in Spend</b> every week, ${yours} ${fmt(p.start.total)} could grow to <b>${fmt(year.total)}</b> in a year, including about <b>${fmt(year.interest)}</b> interest.`
+    : `If no more money is added, interest could grow ${yours} ${fmt(p.start.total)} to <b>${fmt(year.total)}</b> in a year (about <b>${fmt(year.interest)}</b> interest).`;
+  return `${projLine(p.series, [p.horizons[3], p.horizons[6], p.horizons[12]])}<div class="horiz">${cells}</div><p class="est">This is only an estimate. It uses today's rules and assumes you don't spend from the bank.</p><p class="muted">${cap}</p>`;
+}
+function kidGrow(k) {
+  const contribute = ui.projMode === 'save';
+  const wSave = weeklySaveFor(k);
+  const src = E.moneySources(S, k.id);
+  const months = E.interestByMonth(S, k.id);
+  const yearInt = months.reduce((a, m) => a + m.cents, 0);
+  const slider = contribute ? `<label class="l">Each week, put this much in Save <b>${fmt(wSave)}</b></label>
+    <input class="slider" type="range" min="0" max="${S.settings.allowanceCents}" step="100" value="${wSave}" data-act="projSave" aria-label="Weekly amount to Save">
+    <div class="split-nums"><span class="sp">💸 Spend <b>${fmt(S.settings.allowanceCents - wSave)}</b></span><span class="sv">🐷 Save <b>${fmt(wSave)}</b></span></div>` : '';
+  const peek = parentPeek();
+  return `<h2 class="h2">🔮 ${peek ? 'What will ' + esc(k.name) + "'s money grow to?" : 'What will my money grow to?'}</h2>
+  <section class="card">
+    <div class="proj-modes">
+      <button class="${contribute ? 'on' : ''}" data-act="projMode" data-m="save">${peek ? 'If she keeps saving' : 'If I keep saving my allowance'}</button>
+      <button class="${!contribute ? 'on' : ''}" data-act="projMode" data-m="stop">${peek ? 'If no more money is added' : 'If I stop adding money'}</button>
+    </div>
+    ${slider}
+    <div id="proj-live">${projInner(k)}</div>
+  </section>
+  <section class="card"><div class="card-h"><b>📈 ${peek ? esc(k.name) + "'s money over time" : 'All my money over time'}</b></div>
+    <p class="muted">🧡 Spend sits on top of 💚 Save. The top of the stack is everything ${peek ? k.name + ' has' : 'you have'}.</p>
+    ${balanceChart(E.balanceSeries(S, k.id))}</section>
+  <section class="card"><div class="card-h"><b>🥧 ${peek ? 'Where ' + esc(k.name) + "'s money came from" : 'Where my money came from'}</b></div>
+    ${donutChart(src)}</section>
+  <section class="card"><div class="card-h"><b>🌱 Interest each month</b></div>
+    ${yearInt ? `<p class="quiet">Interest this year ${fmt(yearInt)}</p>` : ''}
+    ${interestBars(months)}</section>`;
+}
+function kidStmts(k) {
+  if (ui.stmt) return viewStatement(k, ui.stmt);
+  const rows = E.statementMonths(S, k.id).map(key => { const st = E.statement(S, k.id, key); return `<button class="stmt-row" data-act="openStmt" data-key="${key}"><span class="tx-ic">📄</span><div class="tx-m"><b>${E.monthLabel(key)}</b><small>${st.partial ? 'Month so far' : 'Ready to read'} · interest ${fmt(st.total.interest)}</small></div><span class="amt">${fmt(st.total.closing)}</span></button>`; }).join('');
+  return `<h2 class="h2">📄 ${parentPeek() ? esc(k.name) + "'s statements" : 'My statements'}</h2><p class="muted">A new one shows up every month. Tap one to read it.</p><div class="stmt-list">${rows}</div>`;
+}
+function viewStatement(k, key) {
+  const st = E.statement(S, k.id, key);
+  const cols = ['spend', 'save', 'give', 'gift', 'total'];
+  const always = new Set(['opening', 'deposits', 'spending', 'interest', 'closing']);
+  const labels = { opening: 'Opening balance', deposits: 'Deposits', spending: 'Spending', interest: '🌱 Interest earned', moved: 'Moved Spend ↔ Save', toGive: 'Moved to Give', sibling: 'Sister payments', giftIn: 'Gift envelopes in', giftOut: 'Gifts spent', donated: '💛 Donations', closing: 'Closing balance' };
+  const show = f => always.has(f) || cols.some(b => st[b][f]);
+  const row = (l, f, cls = '') => show(f) ? `<tr class="${cls}"><th>${l}</th>${cols.map(b => `<td class="${st[b][f] < 0 ? 'neg' : ''}">${f === 'opening' || f === 'closing' ? fmt(st[b][f]) : fmtSigned(st[b][f])}</td>`).join('')}</tr>` : '';
+  const endLbl = st.partial ? 'Today, ' + fmtDayShort(S.today) : fmtDayShort(st.endDay);
+  const giveCall = st.donations.length ? `<div class="interest-callout">💛 You gave <b>${fmt(st.donations.reduce((a, d) => a + d.cents, 0))}</b>${st.match ? ` and a grown-up matched <b>${fmt(st.match)}</b>, so <b>${fmt(st.given)}</b> went to charities` : ''}.</div>` : '';
+  return `<div class="stmt-wrap"><div class="no-print stmt-bar"><button class="back inline" data-act="closeStmt">‹ All statements</button><button class="pill" data-act="print">🖨️ Print</button></div>
+  <article class="stmt-paper"><header><div><b class="brand-s">🐷 ${BRAND}</b><small>Monthly statement</small></div><div class="r"><b>${E.monthLabel(key)}</b><small>${k.name}</small></div></header>
+  ${st.partial ? `<p class="partial">This month isn't over yet — numbers are through ${endLbl}.</p>` : ''}
+  <div class="stmt-scroll"><table class="stmt"><thead><tr><th></th><th>💸 Spend</th><th>🐷 Save</th><th>💛 Give</th><th>🎁 Gifts</th><th>Total</th></tr></thead><tbody>
+   ${row('Opening balance', 'opening')}${row('Deposits', 'deposits')}${row('Spending', 'spending')}${row('🌱 Interest earned', 'interest', 'hl')}${row('Moved Spend ↔ Save', 'moved')}${row('Moved to Give', 'toGive')}${row('Sister payments', 'sibling')}${row('Gift envelopes in', 'giftIn')}${row('Gifts spent', 'giftOut')}${row('💛 Donations', 'donated')}${row('Closing balance', 'closing', 'tot')}</tbody></table></div>
+  <p class="stmt-all">All together: opened at ${fmt(st.total.opening)}, ended at <b>${fmt(st.total.closing)}</b></p>
+  ${st.total.interest ? `<p class="quiet">Interest this month: ${fmt(st.total.interest)}</p>` : ''}
+  ${giveCall}
+  <h3>What happened</h3><ul class="txs">${st.txs.slice().reverse().map(t => txRow(t, null).replace('</small>', ' · ' + bucketWord(t) + '</small>')).join('') || '<li class="empty">Nothing this month</li>'}</ul>
+  <p class="fine">Pretend money kept in the family ledger. Gift envelopes you hold for a surprise stay off your sister's statement. Allowances and interest are posted automatically.</p></article></div>`;
+}
+
+// ---------- parent ----------
+function parentShell(inner) {
+  const onSet = ui.ptab === 'settings', onChores = ui.ptab === 'chores';
+  const peekKid = !onSet && !onChores && ui.pKid && S.kids[ui.pKid];
+  const day = fmtDayLong(S.today);
+  let head, style = '', tabs = '';
+  if (onSet) {
+    head = `<button class="pill" data-act="parentHome">‹ Home</button><div><b>Settings</b></div><small class="parent-date">${day}</small>`;
+  } else if (onChores) {
+    head = `<button class="pill" data-act="parentHome">‹ Home</button><div><b>Chores</b></div><small class="parent-date">${day}</small>`;
+  } else if (peekKid) {
+    head = `<button class="pill" data-act="closePKid">‹ All kids</button><div class="who-mini">${avatar(peekKid)}<b>${esc(peekKid.name)}</b></div><small class="parent-date">${day}</small>`;
+    style = ` style="--c:${peekKid.color}"`;
+    tabs = kidTabs(peekKid);
+  } else {
+    head = `<span class="avatar" style="--c:#8f7cff">${ui.parent.emoji}</span><div><b>Hi ${esc(ui.parent.name)}!</b></div><button class="pill switch-kids" data-act="home">Switch to kids</button><small class="parent-date">${day}</small>`;
+  }
+  return `<div class="shell parent${onSet ? ' on-settings' : ''}${peekKid ? ' peek' : ''}"${style}><header class="top parent-top">${head}</header>
+  <div class="content">${inner}</div>${tabs}</div>`;
+}
+const who = t => t.by;
+function pKidCard(k) {
+  const sp = bal(k.id, 'spend'), sv = bal(k.id, 'save'), gv = E.giveSplit(S, k.id);
+  const total = E.owedTotal(S, k.id);
+  const earned = E.interestEarned(S, k.id);
+  const gifts = E.giftEnvelopes(S, k.id).filter(e => E.envBalance(S, e.id) > 0);
+  const giftLine = gifts.map(e => `🎁 ${esc(e.title)} · ${fmt(E.envBalance(S, e.id))}`).join(' · ');
+  const quiet = [earned ? `includes ${fmt(earned)} interest` : '', giftLine].filter(Boolean).join(' · ');
+  return `<button type="button" class="card pkid" style="--c:${k.color}" data-act="openPKid" data-k="${k.id}" aria-label="View ${esc(k.name)}'s bank"><div class="card-h"><span class="who">${avatar(k)}<span><b>${k.name}</b><small>${k.grade}</small></span></span><b class="num-s">${fmt(total)}</b></div>
+    <div class="mini2 split3"><div><small>💸 Spend</small><b>${fmt(sp)}</b></div><div><small>🐷 Save</small><b>${fmt(sv)}</b></div><div><small>💛 Give</small><b>${fmt(gv.total)}</b></div></div>
+    ${quiet ? `<p class="quiet pkid-quiet">${quiet}</p>` : ''}</button>`;
+}
+function pendingItems(kidId) {
+  const spendPend = S.requests.filter(r => r.status === 'pending' && r.kind !== 'gift' && (!kidId || r.kid === kidId)).sort((a, b) => a.id - b.id);
+  const giftPend = S.requests.filter(r => r.status === 'pending' && r.kind === 'gift' && (!kidId || r.kid === kidId)).sort((a, b) => a.id - b.id);
+  const donPend = (S.donations || []).filter(d => d.status === 'pending' && (!kidId || d.kid === kidId)).sort((a, b) => a.id - b.id);
+  const moves = S.moves.filter(m => m.status === 'waiting' && (!kidId || m.kid === kidId));
+  const spendCard = r => { const k = S.kids[r.kid]; return `<li class="preq" style="--c:${k.color}">${avatar(k)}<div class="tx-m"><b>${k.name} wants ${fmt(r.cents)} for “${esc(r.what)}”</b><small>Asked ${fmtDay(r.day)} · Spend has ${fmt(bal(k.id, 'spend'))}</small></div><div class="actions tight"><button class="btn primary small" data-act="decide" data-r="${r.id}" data-ok="1">Approve</button><button class="btn small" data-act="decide" data-r="${r.id}" data-ok="0">Not now</button></div></li>`; };
+  const giftCard = r => { const k = S.kids[r.kid], who = S.kids[r.forKid]; const env = (S.envelopes || []).find(e => e.id === r.envId); return `<li class="preq" style="--c:${k.color}">${avatar(k)}<div class="tx-m"><b>${k.name} wants ${fmt(r.cents)} from “${esc(env ? env.title : 'Gift')}” for “${esc(r.what)}”</b><small>Gift for ${who.name} · envelope has ${fmt(E.envBalance(S, r.envId))} · ${fmtDay(r.day)}</small></div><div class="actions tight"><button class="btn primary small" data-act="decide" data-r="${r.id}" data-ok="1">Approve</button><button class="btn small" data-act="decide" data-r="${r.id}" data-ok="0">Not now</button></div></li>`; };
+  const donCard = d => { const k = S.kids[d.kid]; return `<li class="preq" style="--c:${k.color}">${avatar(k)}<div class="tx-m"><b>${k.name} wants to give to ${d.charityEmoji} ${esc(d.charityName)}</b><small>${esc(E.donationCaption(d, ui.parent.name))} · you'll pay it from the Ready to donate list</small></div><div class="actions tight"><button class="btn primary small" data-act="decideDon" data-d="${d.id}" data-ok="1">Approve</button><button class="btn small" data-act="decideDon" data-d="${d.id}" data-ok="0">Cancel</button></div></li>`; };
+  const moveRow = m => { const k = S.kids[m.kid]; return `<li class="tx quiet-move"><span class="tx-ic">⏳</span><div class="tx-m"><b>${k.name}: ${fmt(m.cents)} Save → Spend</b><small>${E.moveReady(S, m) ? 'Ready — waiting for ' + k.name + ' to confirm' : plural(E.moveDaysLeft(S, m), 'day') + ' left in the wait'}</small></div></li>`; };
+  const actionRows = choreApproveRows(kidId) + spendPend.map(spendCard).join('') + giftPend.map(giftCard).join('') + donPend.map(donCard).join('');
+  const moveRows = moves.map(moveRow).join('');
+  if (!actionRows && !moveRows) return '';
+  return `<section class="pending-sec"><h2 class="h2">Waiting for you</h2><ul class="txs preqs">${actionRows}${moveRows}</ul></section>`;
+}
+// ---------- chores & family board (v16) ----------
+const KITCHEN_KEY = 'centsible-kitchen-v1';
+const kitchenOn = () => { try { return localStorage.getItem(KITCHEN_KEY) === '1'; } catch (e) { return false; } };
+const JAR_LABEL = { spend: 'Spend', save: 'Save', give: 'Give' };
+const timeLabel = tm => { if (!tm) return ''; const [h, m] = String(tm).split(':').map(Number); return (h % 12 || 12) + ':' + String(m).padStart(2, '0') + ' ' + (h < 12 ? 'AM' : 'PM'); };
+const choreItems = () => S.choreItems || [];
+const kidChoreItems = kid => choreItems().filter(i => i.kid === kid && (i.status === 'todo' || i.status === 'pending' || (i.status === 'approved' && i.decidedDay === S.today)));
+const choreSub = i => fmt(i.cents) + ' → ' + JAR_LABEL[i.bucket] + (i.dueTime ? ' · by ' + timeLabel(i.dueTime) : '') + (i.day < S.today && i.status !== 'approved' ? ' · from ' + fmtDayShort(i.day) : '');
+const approveBtns = i => `<button class="btn primary small" data-act="choreApprove" data-i="${esc(i.id)}" data-c="${i.cents}">Approve</button><button class="btn small" data-act="choreNo" data-i="${esc(i.id)}">Not quite</button>`;
+const scheduleText = c => c.kind === 'daily' ? 'Every day' : c.kind === 'weekdays' ? 'Weekdays' : c.kind === 'days' ? (c.days || []).map(d => E.DOWS[d].slice(0, 3)).join(', ') : 'Once · ' + fmtDayShort(c.onceDay);
+function kidChoresCard(k, peek) {
+  const items = kidChoreItems(k.id); if (!items.length) return '';
+  const done = items.filter(i => i.status === 'approved').length;
+  const rows = items.map(i => {
+    const note = i.status === 'todo' && i.note ? `<small class="chore-note">Not quite: ${esc(i.note)}</small>` : '';
+    let left, right = '';
+    if (i.status === 'approved') { left = '<span class="chore-check done" aria-hidden="true">✓</span>'; right = `<span class="chore-st paid">Paid ${fmt(i.cents)}</span>`; }
+    else if (i.status === 'pending') { left = '<span class="chore-check wait" aria-hidden="true">…</span>'; right = peek ? `<span class="chore-acts">${approveBtns(i)}</span>` : `<span class="chore-st">Waiting for a grown-up</span><button type="button" class="link" data-act="choreUndo" data-i="${esc(i.id)}">Undo</button>`; }
+    else left = peek ? '<span class="chore-check" aria-hidden="true"></span>' : `<button class="chore-check" data-act="choreDone" data-i="${esc(i.id)}" aria-label="Mark done: ${esc(i.title)}"></button>`;
+    return `<li class="chore ${i.status}">${left}<div class="chore-m"><b>${esc(i.title)}</b><small>${esc(choreSub(i))}</small>${i.notes ? `<small>${esc(i.notes)}</small>` : ''}${note}</div>${right}</li>`;
+  }).join('');
+  return `<section class="card chores-card" data-tour="k-chores"><div class="card-h"><b>Today’s chores</b><small>${done} of ${items.length} done</small></div><ul class="chore-list">${rows}</ul></section>`;
+}
+function choreApproveRows(kidId) {
+  return choreItems().filter(i => i.status === 'pending' && (!kidId || i.kid === kidId)).sort((a, b) => (a.doneDay || 0) - (b.doneDay || 0)).map(i => {
+    const k = S.kids[i.kid]; if (!k) return '';
+    return `<li class="preq" style="--c:${k.color}">${avatar(k)}<div class="tx-m"><b>${esc(k.name)} finished “${esc(i.title)}”</b><small>${fmt(i.cents)} → ${JAR_LABEL[i.bucket]} · checked off ${fmtDay(i.doneDay || S.today)} · approve to pay</small></div><div class="actions tight">${approveBtns(i)}</div></li>`;
+  }).join('');
+}
+function choresCard() {
+  const act = (S.chores || []).filter(c => c.status === 'active');
+  const today = choreItems().filter(i => i.day === S.today && i.status !== 'cancelled' && i.status !== 'skipped');
+  const done = today.filter(i => i.status === 'approved').length, waiting = choreItems().filter(i => i.status === 'pending').length;
+  const line = act.length ? `${plural(act.length, 'chore')} set up · today ${done} of ${today.length} done${waiting ? ' · <b>' + waiting + ' waiting for you</b>' : ''}` : 'Set up chores with a payout. Kids check them off, you approve, and the money lands in their jar.';
+  return `<section class="card chores-sum" data-tour="chores"><div class="card-h"><b>Chores</b></div><p class="muted">${line}</p>
+    <div class="actions"><button class="btn primary" data-act="openChoreList">${act.length ? 'Manage chores' : '+ Add a chore'}</button><button class="btn" data-act="openBoard">Family board</button></div></section>`;
+}
+function pChores() {
+  const defs = S.chores || [], act = defs.filter(c => c.status === 'active');
+  const todayItems = choreItems().filter(i => i.day <= S.today && (i.status === 'todo' || i.status === 'pending' || (i.day === S.today && i.status !== 'cancelled')));
+  const approvals = choreApproveRows();
+  const todayRows = kidList().map(k => {
+    const mine = todayItems.filter(i => i.kid === k.id); if (!mine.length) return '';
+    return `<li class="chore-kid"><b>${avatar(k)} ${esc(k.name)}</b><ul class="chore-mini">${mine.map(i => `<li class="${i.status}"><span>${esc(i.title)}</span><small>${({ todo: 'To do', pending: 'Waiting', approved: 'Paid ' + fmt(i.cents), skipped: 'Skipped', missed: 'Missed' })[i.status] || i.status}</small>${i.status === 'todo' ? `<button type="button" class="link" data-act="choreSkip" data-i="${esc(i.id)}">Skip</button>` : ''}</li>`).join('')}</ul></li>`;
+  }).join('');
+  const defRows = act.map(c => `<li class="chore-def"><div class="tx-m"><b>${esc(c.title)}</b><small>${fmt(c.cents)} → ${JAR_LABEL[c.bucket]} · ${esc(scheduleText(c))}${c.dueTime ? ' · by ' + timeLabel(c.dueTime) : ''} · ${c.kids.map(id => esc(S.kids[id] ? S.kids[id].name : '?')).join(', ')}</small></div><div class="actions tight"><button class="btn small" data-act="choreEdit" data-id="${c.id}">Edit</button><button class="btn small" data-act="choreRetireAsk" data-id="${c.id}">Retire</button></div></li>`).join('');
+  return `<section class="card"><div class="card-h"><b>Chores</b><button class="pill" data-act="choreAdd">+ Add</button></div>
+    <p class="muted">Kids check a chore off, then you approve it here and the payout lands in their jar. Nothing is paid until you say so.</p>
+    <div class="actions"><button class="btn" data-act="openBoard">Open family board</button></div></section>
+    ${approvals ? `<section class="pending-sec"><h2 class="h2">Waiting for you</h2><ul class="txs preqs">${approvals}</ul></section>` : ''}
+    <section class="card"><div class="card-h"><b>Today</b></div>${todayRows ? `<ul class="chore-kids">${todayRows}</ul>` : '<p class="muted">Nothing scheduled today.</p>'}</section>
+    <section class="card"><div class="card-h"><b>All chores</b></div>${defRows ? `<ul class="chore-defs">${defRows}</ul>` : '<p class="info">Tip: start with one or two, like “Make your bed” every day or “Empty the dishwasher” on weekdays. Add more any time.</p>'}</section>`;
+}
+function choreForm(c) {
+  const kids = kidList(), sel = c ? c.kids : kids.map(k => k.id), kind = c ? c.kind : 'daily', days = c ? c.days : [1, 2, 3, 4, 5];
+  const dateVal = c && c.onceDay != null ? E.ymdOfDay(c.onceDay) : E.ymdOfDay(S.today);
+  const jars = ['spend', 'save'].concat(S.settings.giveOn === false ? [] : ['give']);
+  return `<form data-form="chore" class="form chore-form"><input type="hidden" name="id" value="${c ? c.id : ''}">
+    <label>Chore</label><input name="title" maxlength="60" required placeholder="Make your bed" value="${c ? esc(c.title) : ''}">
+    <label>Notes <small>(optional)</small></label><input name="notes" maxlength="300" placeholder="Anything they should know" value="${c ? esc(c.notes || '') : ''}">
+    <div class="row2"><div><label>Pays</label><div class="amt-in"><span>$</span><input name="amt" inputmode="decimal" required value="${c ? (c.cents / 100).toFixed(2) : '1.00'}"></div></div>
+    <div><label>Into</label><select name="bucket">${jars.map(j => `<option value="${j}" ${(c ? c.bucket : 'spend') === j ? 'selected' : ''}>${JAR_LABEL[j]}</option>`).join('')}</select></div></div>
+    <label>Who</label><div class="check-list">${kids.map(k => `<label class="check"><input type="checkbox" name="kid_${k.id}" ${sel.includes(k.id) ? 'checked' : ''}> ${esc(k.name)}</label>`).join('')}</div>
+    <label>When</label><select name="kind">${[['once', 'Just once'], ['daily', 'Every day'], ['weekdays', 'Weekdays (Mon–Fri)'], ['days', 'Chosen days']].map(([v, l]) => `<option value="${v}" ${kind === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+    <div class="kind-days${kind === 'days' ? '' : ' hide'}">${E.DOWS.map((d, i) => `<label class="check dchip"><input type="checkbox" name="dow_${i}" ${days.includes(i) ? 'checked' : ''}> ${d.slice(0, 3)}</label>`).join('')}</div>
+    <div class="kind-once${kind === 'once' ? '' : ' hide'}"><input type="date" name="date" value="${dateVal}"></div>
+    <label>Due by <small>(optional · Pacific time)</small></label><input type="time" name="due" value="${c && c.dueTime ? c.dueTime : ''}">
+    <p class="form-err" role="alert"></p><button class="btn primary wide" type="submit">${c ? 'Save chore' : 'Add chore'}</button></form>`;
+}
+function choreSheet(c) { sheet(`<div class="sheet-h"><b>${c ? 'Edit chore' : 'New chore'}</b><button class="x" data-act="closeSheet" aria-label="Close">×</button></div>${choreForm(c)}`); }
+// -- family board
+async function loadBoard() {
+  if (!isReal()) return;
+  try {
+    const r = await apiCall('choreBoard', sess ? { token: sess.token } : { deviceToken: dev && dev.deviceToken });
+    ui.board = r.result; ui.boardErr = '';
+  } catch (e) { ui.boardErr = e.code === 'session' ? 'Please sign in again.' : e.message; if (e.code === 'session') { handleErr(e); }
+  }
+  if (ui.screen === 'board') safeRender();
+}
+const parentIn = () => isReal() ? !!(sess && sess.role === 'parent') : !!ui.parent;
+function boardData() { if (isReal()) return ui.board; const b = E.choreBoard(S); return { ...b, familyName: 'Our family', canApprove: !!ui.parent }; }
+function boardView() {
+  const b = boardData(), can = parentIn();
+  const lock = kitchenOn();
+  const top = `<header class="board-top"><div><span class="board-brand">Centsible Kids</span><h1>${b ? fmtDayLong(b.today) : 'Family board'}</h1>${b && b.familyName ? `<p>${esc(b.familyName)}</p>` : ''}</div>
+    <div class="board-acts">${can ? (lock ? '<button class="pill" data-act="home">Lock</button>' : '<button class="pill" data-act="closeBoard">‹ Back</button>') : `${lock ? '' : '<button class="pill" data-act="closeBoard">‹ Back</button>'}<button class="pill" data-act="parentLogin">Grown-ups</button>`}</div></header>`;
+  if (!b) return `<main class="board">${top}<p class="board-hint">${ui.boardErr ? esc(ui.boardErr) : 'Loading the family board…'}</p></main>`;
+  const tiles = b.kids.map(k => {
+    const items = k.chores.filter(i => i.status !== 'skipped' && i.status !== 'cancelled' && i.status !== 'missed');
+    const total = items.length, done = items.filter(i => i.status === 'approved').length, pct = total ? Math.round(100 * done / total) : 0;
+    const who = `${avatar(k, 'xl')}<span class="bw-n"><b>${esc(k.name)}</b><small>${total ? done + ' of ' + total + ' done' : 'No chores today'}</small></span>`;
+    const tot = k.totals ? `<div class="board-tot"><span>Spend<b>${fmt(k.totals.spend)}</b></span><span>Save<b>${fmt(k.totals.save)}</b></span>${S.settings && S.settings.giveOn === false ? '' : `<span>Give<b>${fmt(k.totals.give)}</b></span>`}</div>` : '';
+    const rows = items.map(i => {
+      const st = i.status === 'approved' ? '<span class="chore-st paid">Paid ✓</span>' : i.status === 'pending' ? (can ? `<span class="chore-acts">${approveBtns(i)}</span>` : '<span class="chore-st">Waiting for approval</span>') : '';
+      const mark = i.status === 'approved' ? '✓' : i.status === 'pending' ? '…' : '';
+      const chk = `<span class="chore-check ${i.status === 'approved' ? 'done' : i.status === 'pending' ? 'wait' : ''}" aria-hidden="true">${mark}</span>`;
+      const body = `${chk}<div class="chore-m"><b>${esc(i.title)}</b><small>${fmt(i.cents)}${i.dueTime ? ' · by ' + timeLabel(i.dueTime) : ''}</small></div>`;
+      return `<li class="board-chore ${i.status}">${can || i.status !== 'todo' ? `<div class="bc-in">${body}</div>` : `<button class="bc-in" data-act="boardKid" data-k="${k.id}" aria-label="${esc(k.name)}: ${esc(i.title)}. Tap to sign in and check it off">${body}</button>`}${st}</li>`;
+    }).join('');
+    return `<section class="board-kid" style="--c:${k.color}">${can ? `<div class="board-who">${who}</div>` : `<button class="board-who" data-act="boardKid" data-k="${k.id}" aria-label="${esc(k.name)} — sign in">${who}</button>`}
+      <div class="board-bar" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><i style="width:${pct}%"></i></div>${tot}
+      <ul class="board-chores">${rows || '<li class="board-empty">Nothing to do today 🎉</li>'}</ul></section>`;
+  }).join('');
+  const banner = b.pendingCount && !can ? `<p class="board-banner">${plural(b.pendingCount, 'chore')} waiting for a grown-up to check</p>` : '';
+  return `<main class="board">${top}${banner}<div class="board-grid">${tiles || '<p class="board-hint">Add kids in Settings to see them here.</p>'}</div>
+    ${can ? '' : '<p class="board-hint">Tap your name to check off chores or see your jars.</p>'}</main>`;
+}
+// ---------- tours ----------
+const TOUR_KEY = 'piggy-bank-tour-v1';
+const PARENT_STEPS = [
+  { ptab: 'overview', title: 'Welcome to your family bank 👋', text: "A quick tour of where things are. It takes about a minute, and you can replay it any time in Settings." },
+  { sel: '.parent-total', ptab: 'overview', title: "Everyone's money", text: "The total across all your kids. Tap a kid below to open their Spend, Save and Give jars, history and goals.", when: () => kidList().length },
+  { sel: '.kidcards .pkid', ptab: 'overview', title: 'Each kid', text: "💸 Spend is for now, 🐷 Save grows with interest, 💛 Give is for helping others.", when: () => kidList().length },
+  { sel: '.parent-acts-card', ptab: 'overview', title: 'Adding money', text: "Deposit extra money, log chores, or add a gift envelope. Withdraw takes money out, and Add to Give fills a kid's Give jar.", when: () => kidList().length },
+  { sel: '[data-tour=chores]', ptab: 'overview', title: 'Chores', text: "Set up chores with a payout and a schedule. Kids check them off, you approve in one tap, and the money lands in their jar. The family board shows today's chores on a kitchen iPad.", when: () => kidList().length },
+  { sel: '[data-tour=ready]', ptab: 'overview', title: 'Ready to donate', text: "When a kid gives and you say yes, the gift waits here. Tap Pay out: we open the charity's page with the amount filled in. You pay there, then tell us it's done." },
+  { sel: '[data-tour=rules-allow]', ptab: 'settings', title: 'Allowance', text: "Pick the weekly amount, the day and the time, for everyone or a different amount for each kid. The bank pays by itself." },
+  { sel: '[data-tour=rules-interest]', ptab: 'settings', title: 'Interest', text: "Spend earns a yearly rate and Save earns a monthly rate. The bonus rate is a head start: it applies until a kid has earned the amount you choose, then the regular Save rate takes over. New rates only apply going forward." },
+  { sel: '[data-tour=rules-lockup]', ptab: 'settings', title: 'Save lockup', text: "Money in Save waits before it can move to Spend, then the kid decides. You choose how many days, or turn it off. Giving from Save can skip the wait.", },
+  { sel: '[data-tour=charities]', ptab: 'settings', title: 'Charities', text: "Choose which places kids can give to in Money rules, and add your own here." },
+  { sel: '[data-tour=grownups]', ptab: 'settings', title: 'Invite your spouse', text: "Send an invite by email, share a link, or show a QR code. They sign in with Apple or Google and see the same family bank.", when: () => isReal() },
+  { sel: '[data-tour=devices]', ptab: 'settings', title: "Set up a kid's device", text: "Show a QR code on your kid's iPad or phone. After that, they log in there with their own PIN." },
+  { ptab: 'overview', title: "You're all set 🎉", text: "Replay this any time from Settings → Take the tour." },
+];
+const KID_STEPS = [
+  { tab: 'home', title: 'Welcome to your bank! 🐷', text: "Let's take a quick look at how it works. It's easy!" },
+  { sel: '[data-tour=k-total]', tab: 'home', title: 'All my money', text: "This is all of your money added up." },
+  { sel: '[data-tour=k-spend]', tab: 'home', title: '💸 Spend', text: "Spend is for things you want right now, like a toy or a treat. Ask a grown-up first." },
+  { sel: '[data-tour=k-save]', tab: 'home', title: '🐷 Save', text: "Save is for later. Money in here grows all by itself!" },
+  { sel: '[data-tour=k-savehero]', tab: 'save', title: 'What is interest?', text: "Interest is money your money earns! Each month the bank adds a little extra to your Save jar. The more you save, the more it grows." },
+  { sel: '[data-tour=k-lockup]', tab: 'save', title: 'The Save wait ⏳', text: "Taking money out of Save means waiting a few days first. That helps you think: do I really want it? Then you choose.", when: () => S.settings.lockupOn !== false && S.settings.coolingDays > 0 },
+  { sel: '[data-tour=k-give]', tab: 'home', title: '💛 Give', text: "Give is for helping others. You can give to a charity you care about.", when: () => S.settings.giveOn !== false },
+  { sel: '[data-tour=k-charities]', tab: 'give', title: 'Pick a place to give', text: "Tap a card to learn what they do. A grown-up says yes and sends your gift. Then you'll see “Your gift was delivered 💛”.", when: () => S.settings.giveOn !== false },
+  { sel: '[data-tour=k-chores]', tab: 'home', title: 'Chores', text: "Do a chore, then tap the circle. A grown-up checks it, and you get paid!", when: () => kidChoreItems(ui.kid).length > 0 },
+  { sel: '[data-tour=k-allow]', tab: 'home', title: '💵 Allowance', text: "Your allowance shows up every week. You choose how much goes to Save and how much to Spend." },
+  { tab: 'home', title: "That's it! 🎉", text: "Tap the ❓ at the top any time to see this again." },
+];
+const tourSeenLocal = id => { const m = getJSON(TOUR_KEY) || {}; return !!(m[id] || m.__all); };
+const tourKeyFor = role => role === 'kid' ? 'kid:' + ui.kid : 'parent:' + (ui.parent && ui.parent.id);
+const tourSeen = role => tourSeenLocal(tourKeyFor(role)) || !!(S.prefs && S.prefs.tourSeen);
+function markTourSeen(role) {
+  const key = tourKeyFor(role);
+  setJSON(TOUR_KEY, { ...(getJSON(TOUR_KEY) || {}), [key]: true });
+  S.prefs = { ...(S.prefs || {}), tourSeen: true };
+  if (isReal() && sess) apiCall('setPref', { token: sess.token, args: { key: 'tourSeen', value: true } }).catch(() => {});
+}
+function startTour(role) {
+  closeSheet();
+  const steps = (role === 'kid' ? KID_STEPS : PARENT_STEPS);
+  ui.tour = { role, steps, i: -1 };
+  tourGo(1);
+}
+function tourGo(dir) {
+  const T = ui.tour; if (!T) return;
+  let i = T.i + dir;
+  for (; i >= 0 && i < T.steps.length; i += dir) {
+    const st = T.steps[i];
+    if (st.when && !st.when()) continue;
+    if (st.ptab && ui.screen === 'parent' && (ui.ptab !== st.ptab || ui.pKid)) { ui.ptab = st.ptab; ui.pKid = null; render(); }
+    if (st.tab && ui.screen === 'kid' && ui.tab !== st.tab) { ui.tab = st.tab; ui.stmt = null; ui.charity = null; render(); }
+    if (st.sel && !document.querySelector(st.sel)) continue;
+    break;
+  }
+  if (i < 0) { T.i = 0; i = 0; }
+  if (i >= T.steps.length) return endTour(true);
+  T.i = i; drawTour(true);
+}
+function endTour(done) {
+  const T = ui.tour; if (!T) return;
+  ui.tour = null; $('#tour-root').innerHTML = '';
+  markTourSeen(T.role);
+  if (T.role === 'kid' && ui.screen === 'kid') { ui.tab = 'home'; render(); }
+  if (T.role === 'parent' && ui.screen === 'parent') { ui.ptab = 'overview'; render(); }
+  scrollTo(0, 0);
+}
+function drawTour(scroll) {
+  const T = ui.tour, root = $('#tour-root'); if (!T) { root.innerHTML = ''; return; }
+  const st = T.steps[T.i]; if (!st) return;
+  const el = st.sel ? document.querySelector(st.sel) : null;
+  if (el && scroll) el.scrollIntoView({ block: 'center', behavior: 'instant' });
+  const vis = T.steps.filter(s => !s.when || s.when());
+  const n = vis.indexOf(st) + 1;
+  const last = vis.indexOf(st) === vis.length - 1, first = vis.indexOf(st) === 0;
+  const r = el ? el.getBoundingClientRect() : null;
+  const pad = 6;
+  const spot = r ? `<div class="tour-spot" style="top:${r.top - pad}px;left:${r.left - pad}px;width:${r.width + pad * 2}px;height:${r.height + pad * 2}px"></div>` : '<div class="tour-dim"></div>';
+  root.innerHTML = `<div class="tour-layer" role="dialog" aria-modal="true" aria-label="Tour">${spot}
+   <div class="tour-card" id="tour-card"><div class="tour-n">${n} of ${vis.length}</div><b>${esc(st.title)}</b><p>${esc(st.text)}</p>
+    <div class="tour-btns"><button class="link" data-act="tourSkip">Skip</button><span class="sp"></span>${first ? '' : '<button class="btn small" data-act="tourBack">Back</button>'}<button class="btn primary small" data-act="tourNext">${last ? 'Done' : 'Next'}</button></div></div></div>`;
+  const card = $('#tour-card'); const vh = innerHeight, vw = innerWidth;
+  const cw = Math.min(340, vw - 24); card.style.width = cw + 'px';
+  const ch = card.offsetHeight;
+  let top, left = Math.max(12, Math.min(vw - cw - 12, r ? r.left + r.width / 2 - cw / 2 : (vw - cw) / 2));
+  if (!r) top = Math.max(12, (vh - ch) / 2);
+  else if (r.bottom + pad + 12 + ch < vh - 8) top = r.bottom + pad + 12;
+  else if (r.top - pad - 12 - ch > 8) top = r.top - pad - 12 - ch;
+  else top = Math.max(12, vh - ch - 12);
+  card.style.top = top + 'px'; card.style.left = left + 'px';
+  const nb = card.querySelector('[data-act=tourNext]'); if (nb) nb.focus({ preventScroll: true });
+}
+let tourTimer = null;
+function maybeAutoTour() {
+  if (ui.tour || tourTimer) return;
+  let role = null;
+  if (ui.screen === 'kid' && ui.tab === 'home' && ui.kid && S.kids[ui.kid]) role = 'kid';
+  else if (ui.screen === 'parent' && ui.ptab === 'overview' && !ui.pKid && ui.parent && kidList().length) role = 'parent';
+  if (!role || tourSeen(role) || ui.sheetOpen) return;
+  tourTimer = setTimeout(() => { tourTimer = null; if (!ui.tour && !$('#sheet-root').innerHTML && ((role === 'kid' && ui.screen === 'kid' && ui.tab === 'home') || (role === 'parent' && ui.screen === 'parent' && ui.ptab === 'overview' && !ui.pKid)) && !tourSeen(role)) startTour(role); }, 600);
+}
+function tourCard() {
+  return `<section class="card"><div class="card-h"><b>Take the tour</b></div><p class="muted">A quick walk through the screens. Kids have their own tour with the ❓ button.</p><button class="btn wide" data-act="startTour" data-id="parent">🧭 Take the tour</button></section>`;
+}
+function showPayConfirm() {
+  const pc = ui.payConfirm; if (!pc) return;
+  sheet(`<div class="sheet-h"><b>Did you finish giving?</b><button class="x" data-act="paidNot" aria-label="Close">×</button></div>
+   <p class="pay-q">Did you complete the <b>${fmt(pc.cents)}</b> donation to <b>${esc(pc.emoji || '💛')} ${esc(pc.name)}</b>?</p>
+   <p class="muted">${/^https:\/\/www\.every\.org\//.test(pc.url) ? 'We opened their page in a new tab with the amount filled in.' : 'We opened their page in a new tab. Enter ' + fmt(pc.cents) + ' there.'} You pay there; no money moves from this app.</p>
+   <div class="actions"><button class="btn primary" data-act="paidYes">Yes, mark paid</button><button class="btn" data-act="paidNot">Not yet</button></div>
+   <p class="fine"><a href="${esc(pc.url)}" target="_blank" rel="noopener">Open the donation page again</a></p>`);
+}
+function readyCard() {
+  const ready = E.readyToDonate(S);
+  const recent = (S.payouts || []).slice().sort((a, b) => b.id - a.id).slice(0, 4);
+  const rows = ready.map(r => `<li class="ready-row"><span class="g-ic">${esc(r.emoji || '💛')}</span><div class="tx-m"><b>${esc(r.name)}</b><small>${plural(r.count, 'gift')} from ${Object.keys(r.kids).map(id => esc(S.kids[id] ? S.kids[id].name : 'a kid')).join(' & ')}</small></div><span class="amt">${fmt(r.cents)}</span><button class="btn primary small" data-act="payOut" data-c="${esc(r.charityId)}">Pay out</button></li>`).join('');
+  const done = recent.map(p => `<li class="tx"><span class="tx-ic">${esc(p.charityEmoji || '💛')}</span><div class="tx-m"><b>${esc(p.charityName)} <span class="donated-badge">Donated</span></b><small>${fmtDayShort(p.day)} · paid by ${esc(p.by)}</small></div><span class="amt">${fmt(p.cents)}</span></li>`).join('');
+  return `<section class="card" data-tour="ready"><div class="card-h"><b>💛 Ready to donate</b></div>
+    ${rows ? `<ul class="ready-list">${rows}</ul><p class="fine">Pay out opens the charity's own donation page with the amount filled in. You pay there; nothing moves from this app. Then tell us it's done.</p>` : '<p class="muted">When your kids give and you approve it, the gift waits here. One tap opens the charity\'s page to pay.</p>'}
+    ${done ? `<div class="card-h sub"><b>Recently donated</b></div><ul class="txs">${done}</ul>` : ''}</section>`;
+}
+function pOverview() {
+  const owed = kidList().reduce((a, k) => a + E.owedTotal(S, k.id), 0);
+  const cards = kidList().map(pKidCard).join('');
+  const feed = S.txs.slice().sort((a, b) => b.day - a.day || b.id - a.id);
+  if (!kidList().length) return `<section class="card setup"><h3>👋 Let's add your kids</h3><p class="muted">Each kid gets a picture, a color, and a 4-number PIN.</p><button class="btn primary wide" data-act="addKidSheet">+ Add a kid</button></section>`;
+  return `<section class="total parent-total"><small>Together</small><div class="big">${fmt(owed)}</div></section>
+  <div class="kidcards">${cards}</div>
+  ${pendingItems()}
+  ${choresCard()}
+  ${readyCard()}
+  <section class="card parent-acts-card"><div class="actions parent-acts"><button class="btn" data-act="openDeposit">💵 Deposit</button><button class="btn" data-act="openChores">🧹 Log chore</button><button class="btn" data-act="openGiftEnv">🎁 Gift envelope</button></div>
+    <p class="fine acts-more"><button type="button" class="link" data-act="openWithdraw">Withdraw</button> · <button type="button" class="link" data-act="openAddGive">Add to Give</button></p></section>
+  <section class="card"><div class="card-h"><b>Latest</b></div><ul class="txs">${feed.slice(0, ui.more.pfeed ? 40 : 8).map(t => txRow(t, x => S.kids[t.kid].name + (x.by && x.by !== S.kids[t.kid].name ? ' · ' + x.by : ''))).join('')}</ul>${!ui.more.pfeed ? '<button class="link" data-act="more" data-k="pfeed">Show more</button>' : ''}</section>`;
+}
+function pKidTools(k) {
+  return `<section class="card parent-acts-card pkid-tools">
+    <div class="actions parent-acts"><button class="btn" data-act="openDeposit">💵 Deposit</button><button class="btn" data-act="openChores">🧹 Log chore</button><button class="btn" data-act="openGiftEnv">🎁 Gift envelope</button></div>
+    <p class="fine acts-more"><button type="button" class="link" data-act="openWithdraw">Withdraw</button> · <button type="button" class="link" data-act="openAddGive">Add to Give</button></p></section>
+    ${pendingItems(k.id)}`;
+}
+function pKidDetail(k) {
+  const tab = ui.tab || 'home';
+  const body = tab === 'give' && ui.charity ? kidCharityDetail(k) : ({ home: kidHome, spend: kidSpend, save: kidSave, give: kidGive, grow: kidGrow, stmts: kidStmts }[tab] || kidHome)(k);
+  return body;
+}
+function moneySheet(opts) {
+  const action = opts.action || 'deposit', isD = action === 'deposit';
+  const kid = opts.kid || ui.pKid || (ui.pMoney && ui.pMoney.kid) || (kidList()[0] && kidList()[0].id);
+  const preset = opts.type || '';
+  ui.pMoney = { kid, action, type: preset };
+  const types = isD ? E.DEPOSIT_TYPES : E.WITHDRAW_TYPES;
+  const title = !isD ? 'Withdraw' : (preset === 'chores' ? 'Chore money' : 'Deposit');
+  const typeField = (isD && preset && types[preset])
+    ? `<input type="hidden" name="type" value="${preset}">`
+    : `<label>Type</label><select name="type">${Object.entries(types).map(([k, v]) => `<option value="${k}" ${preset === k ? 'selected' : ''}>${v.emoji} ${v.label}${k === 'iou' ? ' (money I owe them)' : k === 'apple' ? ' (logged manually)' : ''}</option>`).join('')}</select>`;
+  const info = !isD
+    ? '<p class="info">⌚ <b>Apple Cash payout</b> is for later, when the kids have Apple Watches. Sending Apple Cash happens in your Wallet app; here you just <b>log it by hand</b> so the balance stays right.</p>'
+    : (preset === 'chores' ? '<p class="fine">This is paid into their Spend or Save, however you choose.</p>' : '<p class="info">💡 An IOU is money you owe them. Deposit it here and the kid sees it right away — pay out later.</p>');
+  const go = !isD ? 'Take out' : (preset === 'chores' ? 'Add chore money' : 'Add to their bank');
+  sheet(`<div class="sheet-h"><b>${title}</b><button class="x" data-act="closeSheet" aria-label="Close">×</button></div>
+    <form data-form="pMoney" class="form"><input type="hidden" name="action" value="${action}">
+    <label>Who?</label><div class="seg">${kidList().map(k => `<label><input type="radio" name="kid" value="${k.id}" ${kid === k.id ? 'checked' : ''}><span>${k.emoji} ${k.name}</span></label>`).join('')}</div>
+    ${typeField}
+    <label>Bucket</label><div class="seg"><label><input type="radio" name="bucket" value="spend" checked><span>💸 Spend</span></label><label><input type="radio" name="bucket" value="save"><span>🐷 Save</span></label></div>
+    <label>Amount</label><div class="amt-in"><span>$</span><input name="amt" inputmode="decimal" autocomplete="off" placeholder="0.00" required></div>
+    <label>Note <small>(optional)</small></label><input name="note" maxlength="40" placeholder="${preset === 'chores' ? 'Fed the dog' : isD ? 'Raked leaves' : 'What was it for?'}">
+    <p class="form-err" role="alert"></p>${info}<button class="btn primary wide" type="submit">${go}</button></form>`);
+}
+function giftEnvSheet() {
+  const kid = ui.pKid || (ui.pMoney && ui.pMoney.kid) || (kidList()[0] && kidList()[0].id);
+  sheet(`<div class="sheet-h"><b>🎁 Gift envelope</b><button class="x" data-act="closeSheet" aria-label="Close">×</button></div>
+    <form data-form="giftEnv" class="form">
+    <label>Who holds it? <small>(the other sister won't see this)</small></label>
+    <div class="seg">${kidList().map(k => `<label><input type="radio" name="kid" value="${k.id}" ${kid === k.id ? 'checked' : ''}><span>${k.emoji} ${k.name}</span></label>`).join('')}</div>
+    <label>It's a gift for</label>
+    <div class="seg">${kidList().map(k => `<label><input type="radio" name="forKid" value="${k.id}"><span>${k.emoji} ${k.name}</span></label>`).join('')}</div>
+    <label>Occasion</label><input name="occasion" maxlength="40" placeholder="Amelia's birthday" required>
+    <label>Amount</label><div class="amt-in"><span>$</span><input name="amt" inputmode="decimal" autocomplete="off" placeholder="20.00" required></div>
+    <p class="form-err" role="alert"></p>
+    <p class="info">It lands in a locked envelope, earns no interest, and can only be spent on a gift for that sister after you approve it.</p>
+    <button class="btn primary wide" type="submit">Add gift envelope</button></form>`);
+}
+function addGiveSheet() {
+  const kid = ui.pKid || (ui.pMoney && ui.pMoney.kid) || (kidList()[0] && kidList()[0].id);
+  sheet(`<div class="sheet-h"><b>💛 Add to Give</b><button class="x" data-act="closeSheet" aria-label="Close">×</button></div>
+    <form data-form="addGive" class="form">
+    <label>Whose Give envelope?</label>
+    <div class="seg">${kidList().map(k => `<label><input type="radio" name="kid" value="${k.id}" ${kid === k.id ? 'checked' : ''}><span>${k.emoji} ${k.name}</span></label>`).join('')}</div>
+    <label>Amount</label><div class="amt-in"><span>$</span><input name="amt" inputmode="decimal" autocomplete="off" placeholder="50.00" required></div>
+    <p class="form-err" role="alert"></p>
+    <p class="info">This is family money for giving. It is <b>not</b> matched again. Kids can also move their own Spend or Save into Give, and you can match <b>their</b> part.</p>
+    <button class="btn primary wide" type="submit">Add to Give</button></form>`);
+}
+function signInMethodsCard() {
+  const ids = ui.identities || [];
+  const has = n => ids.some(i => i.provider === n);
+  const row = (n, label) => `<li class="kid-row"><b>${label}</b>${has(n) ? '<span class="muted">Linked ✓</span>' : ''}</li>`;
+  const link = has('apple') ? '' : (APPLE_CLIENT_ID
+    ? `<button class="btn apple wide" data-act="linkApple"><span class="apple-logo" aria-hidden="true"></span>Link Apple</button>`
+    : `<button class="btn apple wide" disabled><span class="apple-logo" aria-hidden="true"></span>Link Apple — setup pending</button>`);
+  return `<section class="card"><div class="card-h"><b>How you sign in</b></div>
+    <ul class="kid-list">${row('apple', 'Apple')}${row('google', 'Google')}</ul>${link}
+    <p class="fine">Link Apple once, and either way of signing in opens the same grown-up.</p></section>`;
+}
+function realSettings() {
+  if (!ui.identities && !ui.identLoading) { ui.identLoading = true; loadIdentities().finally(() => { ui.identLoading = false; }); }
+  const kids = kidList().map(k => `<li class="kid-row">${avatar(k)}<b>${esc(k.name)}</b><button class="link" data-act="editKidSheet" data-k="${esc(k.id)}">Edit</button></li>`).join('');
+  const parents = (S.parents || []).map(p => `<li class="kid-row"><span class="avatar" style="--c:#8f7cff">${esc(p.emoji || '🙂')}</span><b>${esc(p.name)}</b></li>`).join('');
+  return `<h2 class="h2">Family</h2>
+  <section class="card"><div class="card-h"><b>Kids</b><button class="pill" data-act="addKidSheet">+ Add a kid</button></div>
+    <ul class="kid-list">${kids || '<li class="muted">No kids yet.</li>'}</ul><p class="fine">Edit changes a kid's name, picture, color, or PIN.</p></section>
+  <section class="card" data-tour="grownups"><div class="card-h"><b>Grown-ups</b><button class="pill" data-act="inviteSheet">+ Invite</button></div>
+    <ul class="kid-list">${parents}</ul><p class="fine">Grown-ups sign in with Apple or Google. Invite your spouse so they can sign in too.</p></section>
+  ${signInMethodsCard()}
+  <section class="card"><h3>⏰ Automatic money</h3><p class="muted">The bank pays allowance on ${E.DOWS[S.settings.allowanceDow]}s at ${S.settings.allowanceHour || 8}:00 and interest on the 1st, by itself. Safe to check anytime:</p><button class="btn wide" data-act="jobsDry">🧪 Check what's due (dry run)</button></section>`;
+}
+function themeBlock() {
+  const p = themePref();
+  const opt = (id, ic, label, sub) => `<button class="${p === id ? 'on' : ''}" data-act="setTheme" data-t="${id}">${ic} <b>${label}</b><div class="muted" style="margin:0">${sub}</div></button>`;
+  return `<p class="l">Color theme</p><div class="theme-opts">${opt('light', '☀️', 'Light', 'Always use the sunny look')}${opt('dark', '🌙', 'Dark', 'Always use the nighttime look')}${opt('auto', '📱', 'Auto', 'Match this iPad or phone')}</div>`;
+}
+function kitchenRow() { return `<label class="switch kitchen-sw"><input type="checkbox" data-act="toggleKitchen" ${kitchenOn() ? 'checked' : ''}><span class="knob"></span><span class="sw-l">Shared family iPad: open the family board first</span></label><p class="fine">Kids tap their name and PIN to check off chores, then the board comes back. It locks itself after 2 minutes. Grown-ups are signed out after 3.</p>`; }
+function deviceSettingsCard() {
+  if (isReal()) {
+    const st = ({ ok: 'Synced', syncing: 'Syncing…', offline: 'Can’t reach the bank — will retry' })[syncState] || syncState;
+    return `<section class="card"><div class="card-h"><b>This device</b></div>
+      <p class="muted">${deviceLine()}</p>
+      <p class="today">Status: <b>${esc(st)}</b></p>
+      ${kitchenRow()}
+      <div class="actions"><button class="btn primary" data-act="refreshNow">⟳ Refresh now</button><button class="btn" data-act="useDemo">🧪 Try the demo</button></div>
+      <button class="btn danger wide" data-act="forgetAsk">Forget this device</button></section>`;
+  }
+  return `<section class="card"><div class="card-h"><b>Demo</b></div>
+    ${kitchenRow()}
+    <p class="demo-note">Demo only — these buttons speed up time so you can try allowance and interest.</p>
+    <p class="today">Pretend today: <b>${fmtDayLong(S.today)}</b></p>
+    <div class="actions"><button class="btn primary" data-act="ff" data-n="week">⏩ Fast-forward 1 week</button><button class="btn primary" data-act="ff" data-n="month">⏭️ Fast-forward 1 month</button></div>
+    <p class="fine">1 week pays an allowance. 1 month crosses the 1st, so interest posts and a statement appears. Try 2 weeks (tap twice) to finish a cooling-off wait.</p>
+    <div class="hintbox"><b>Demo logins</b><br>Cora <code>1111</code> · Amelia <code>2222</code> · Grown-ups <code>0000</code></div>
+    <button class="btn danger wide" data-act="resetAsk">↺ Reset demo</button>
+    ${dev && dev.real ? '<button class="btn wide" data-act="useReal">🐷 Back to our family bank</button>' : '<button class="btn wide" data-act="setupDevice">📱 Set up this device for real</button>'}</section>`;
+}
+function deviceLine() {
+  const host = (() => { try { return new URL(apiBase()).host; } catch (e) { return '?'; } })();
+  return `Connected to ${esc(ui.familyName || 'our family bank')} <span class="muted">(${esc(host)}${dev && dev.deviceToken ? ', kids can log in here' : ''})</span>.`;
+}
+const hourLabel = h => (h % 12 || 12) + ':00 ' + (h < 12 ? 'AM' : 'PM');
+const pctStr = b => String(+(b / 100).toFixed(2));
+function rulesPreviewText(v) {
+  const first = v.teaserOn ? v.teaser : v.after;
+  const sv = c => fmt(E.roundDiv(10000 * c, 10000));
+  const spend = fmt(E.roundDiv(10000 * v.spend, 120000));
+  return `At these rates $100 in Save earns about ${sv(first)} a month${v.teaserOn ? ' while the bonus lasts, then ' + sv(v.after) : ''}. $100 in Spend earns about ${spend} a month.`;
+}
+function moneyRulesCard() {
+  const s = S.settings;
+  const sw = (name, on, label) => `<label class="switch"><input type="checkbox" name="${name}" ${on ? 'checked' : ''}><span class="knob"></span><span class="sw-l">${label}</span></label>`;
+  const row = (label, hint, ctl) => `<div class="rule-row"><div class="rule-l"><b>${label}</b><small>${hint}</small></div><div class="rule-c">${ctl}</div></div>`;
+  const kidRows = kidList().map(k => row(esc(k.name) + "'s allowance", 'Leave blank to use the family amount.', `<div class="amt-in"><span>$</span><input name="ka_${esc(k.id)}" inputmode="decimal" placeholder="${(s.allowanceCents / 100).toFixed(2)}" value="${Number.isInteger((s.kidAllowance || {})[k.id]) ? (s.kidAllowance[k.id] / 100).toFixed(2) : ''}"></div>`)).join('');
+  const chRows = (S.charities || []).map(c => `<label class="check"><input type="checkbox" name="ch_${esc(c.id)}" ${(s.hiddenCharities || []).includes(c.id) ? '' : 'checked'}> ${c.emoji} ${esc(c.name)}</label>`).join('');
+  const v = { teaserOn: s.teaserOn !== false, teaser: s.saveTeaserBps, after: s.saveAfterBps, spend: s.spendAprBps };
+  return `<section class="card rules" data-tour="rules"><div class="card-h"><b>Money rules</b></div>
+   <p class="muted">Changes start now and never rewrite what's already in anyone's history.</p>
+   <form data-form="rules" class="form rules-form">
+    <div class="rule-group" data-tour="rules-allow"><h4>💵 Allowance</h4>
+     ${row('Weekly amount', 'Paid to each kid, split by their Save %.', `<div class="amt-in"><span>$</span><input name="allow" inputmode="decimal" value="${(s.allowanceCents / 100).toFixed(2)}"></div>`)}
+     ${row('Day', 'The bank pays by itself.', `<select name="dow">${E.DOWS.map((d, i) => `<option value="${i}" ${s.allowanceDow === i ? 'selected' : ''}>${d}</option>`).join('')}</select>`)}
+     ${row('Time', 'Pacific Time.', `<select name="hour">${Array.from({ length: 24 }, (_, h) => `<option value="${h}" ${(s.allowanceHour ?? 8) === h ? 'selected' : ''}>${hourLabel(h)}</option>`).join('')}</select>`)}
+     ${kidRows}</div>
+    <div class="rule-group" data-tour="rules-interest"><h4>🌱 Interest</h4>
+     ${row('Spend', 'A yearly rate, paid monthly (÷ 12).', `<div class="amt-in"><input name="spend" inputmode="decimal" value="${pctStr(s.spendAprBps)}"><span>% / year</span></div>`)}
+     ${row('Save', 'Paid on the 1st of each month.', `<div class="amt-in"><input name="after" inputmode="decimal" value="${pctStr(s.saveAfterBps)}"><span>% / month</span></div>`)}
+     ${row('Bonus interest', 'A higher Save rate to get kids started.', sw('teaserOn', v.teaserOn, 'On'))}
+     ${row('Bonus rate', 'Used until the bonus ends.', `<div class="amt-in"><input name="teaser" inputmode="decimal" value="${pctStr(s.saveTeaserBps)}"><span>% / month</span></div>`)}
+     ${row('Bonus ends at', 'Total Save interest a kid has earned. After that, the regular Save rate.', `<div class="amt-in"><span>$</span><input name="cap" inputmode="decimal" value="${(s.teaserCapCents / 100).toFixed(2)}"></div>`)}
+     <p class="rule-preview" id="rules-preview">${rulesPreviewText(v)}</p></div>
+    <div class="rule-group" data-tour="rules-lockup"><h4>⏳ Save lockup</h4>
+     ${row('Lockup', 'Money leaving Save for Spend has to wait, then the kid decides.', sw('lockupOn', s.lockupOn !== false, 'On'))}
+     ${row('Days', '0 to 90.', `<div class="amt-in"><input name="cool" inputmode="numeric" value="${s.coolingDays}"><span>days</span></div>`)}
+     ${row('Giving skips it', 'Kids can give from Save with no wait.', sw('exempt', s.giveFromSaveExempt !== false, 'On'))}</div>
+    <div class="rule-group" data-tour="rules-give"><h4>💛 Giving</h4>
+     ${row('Give jar', 'Turn it off to hide giving from kids.', sw('giveOn', s.giveOn !== false, 'On'))}
+     ${row('Match', 'What you add when a kid donates their own money.', `<select name="match">${[[0, 'Off'], [5000, '0.5×'], [10000, '1× (dollar for dollar)'], [20000, '2×']].map(([x, l]) => `<option value="${x}" ${s.matchBps === x ? 'selected' : ''}>${l}</option>`).join('')}</select>`)}
+     ${row('Match cap', 'Per kid, per month. $0 means no cap.', `<div class="amt-in"><span>$</span><input name="mcap" inputmode="decimal" value="${((s.matchCapCents || 0) / 100).toFixed(2)}"></div>`)}
+     <div class="rule-l"><b>Places kids can give</b><small>Uncheck to hide one from kids.</small></div><div class="check-list">${chRows}</div></div>
+    <div class="rule-group"><h4>Family board</h4>
+     ${row('Show balances', 'Show each kid’s Spend, Save and Give totals on the family board.', sw('boardTotals', s.boardTotals !== false, 'On'))}</div>
+    <p class="form-err" role="alert"></p><button class="btn primary wide" type="submit">Save money rules</button></form></section>`;
+}
+function readRules(fd) {
+  const num = (n, f, label) => { const v = f(String(fd.get(n) || '').trim()); if (v === null) throw new Error('Check “' + label + '” — use a plain number like 5 or 0.8'); return v; };
+  const kidAllowance = {};
+  for (const k of kidList()) { const raw = String(fd.get('ka_' + k.id) || '').trim(); if (raw !== '') { const c = E.parseCents(raw); if (c === null) throw new Error('Check ' + k.name + '’s allowance.'); kidAllowance[k.id] = c; } }
+  const cool = parseInt(String(fd.get('cool') || ''), 10);
+  if (!Number.isInteger(cool) || cool < 0 || cool > 90) throw new Error('Lockup days: a number from 0 to 90.');
+  const mcapRaw = String(fd.get('mcap') || '').trim(); const mcap = mcapRaw === '' ? 0 : E.parseCents(mcapRaw);
+  if (mcap === null) throw new Error('Match cap should be like 20 or 0');
+  return { allowanceCents: num('allow', E.parseCents, 'Weekly amount'), allowanceDow: +fd.get('dow'), allowanceHour: +fd.get('hour'),
+    spendAprBps: num('spend', E.parseBps, 'Spend interest'), saveAfterBps: num('after', E.parseBps, 'Save interest'), saveTeaserBps: num('teaser', E.parseBps, 'Bonus rate'), teaserCapCents: num('cap', E.parseCents, 'Bonus ends at'),
+    teaserOn: fd.get('teaserOn') === 'on', lockupOn: fd.get('lockupOn') === 'on', coolingDays: cool, giveFromSaveExempt: fd.get('exempt') === 'on', giveOn: fd.get('giveOn') === 'on', boardTotals: fd.get('boardTotals') === 'on',
+    matchBps: +fd.get('match'), matchCapCents: mcap, kidAllowance, hiddenCharities: (S.charities || []).filter(c => fd.get('ch_' + c.id) !== 'on').map(c => c.id) };
+}
+function pSettings() {
+  const s = S.settings, pc = b => (b / 100).toString();
+  const devices = canPairQr() ? `<section class="card" data-tour="devices"><div class="card-h"><b>Kid devices</b></div>
+    <p class="muted">Show a QR code that a kid's phone or iPad can scan. After that, kids log in there with their PIN. The code works for 5 minutes and only once.</p>
+    <button class="btn primary wide" data-act="addDevice">📱 Set up a kid's device</button></section>` : '';
+  return `${tourCard()}${themeBlock()}
+  ${deviceSettingsCard()}
+  ${devices}${moneyRulesCard()}${isReal() ? realSettings() : ''}
+  <section class="card" data-tour="charities"><div class="card-h"><b>Places to give</b><button class="pill" data-act="editCharity">+ Add</button></div>
+    <p class="muted">Kids see a short description and what a gift can do. Official sites are linked for grown-ups.</p>
+    <ul class="charity-admin">${(S.charities || []).map(c => { const ch = E.enrichCharity(c) || c; return `<li class="env-card"><div class="m-top"><b>${ch.emoji} ${esc(ch.name)}</b><span><button class="link" data-act="editCharity" data-id="${esc(ch.id)}">Edit</button> <button class="link" data-act="delCharity" data-id="${esc(ch.id)}">Remove</button></span></div><small>${ch.cause ? esc(ch.cause) + ' · ' : ''}${esc(ch.blurb)}${ch.url ? ` · <a href="${esc(ch.url)}" target="_blank" rel="noopener">${esc((() => { try { return new URL(ch.url).host.replace(/^www\./,''); } catch (e) { return 'Official site'; } })())}</a>` : ''}</small></li>`; }).join('')}</ul>
+  </section>
+  <section class="card"><b>How the rules work</b><ul class="rules"><li>Interest posts on the <b>1st of each month</b>, on each bucket's balance at that moment, rounded to the nearest cent.</li><li>Spend: ${fmtPct(s.spendAprBps)} a year ÷ 12 = <b>${(s.spendAprBps / 1200).toFixed(3).replace(/0+$/, '')}% a month</b>.</li><li>Save: ${fmtPct(s.saveTeaserBps)} a month until a kid's lifetime Save interest reaches ${fmt(s.teaserCapCents)}; then ${fmtPct(s.saveAfterBps)} a month. The month that crosses the line is still paid at the bonus rate.</li><li>Save → Spend takes ${s.coolingDays} days; the kid confirms or cancels. Spend → Save is instant. Spend or Save → Give is instant after a confirm, and kids can also give straight from Spend or Save with no 14-day wait; Give earns no interest.</li><li>Gift envelopes are locked, earn no interest, and are hidden from the sister the gift is for.</li><li>Charity match applies only to money the kid moved into Give from Spend or Save, not to family money you already put in Give. Match comes from you, not the kid's balance.</li><li>Changing a rate affects future interest and future matches only.</li></ul></section>`;
+}
+
+// ---------- sheets ----------
+function sheet(html) { $('#sheet-root').innerHTML = `<div class="sheet-back" data-act="closeSheetBack"><div class="sheet" role="dialog" aria-modal="true">${html}</div></div>`; const i = $('#sheet-root input:not([type=radio])'); if (i && matchMedia('(pointer:fine)').matches) i.focus(); }
+const closeSheet = () => { $('#sheet-root').innerHTML = ''; if (ui.dirty) { ui.dirty = false; setTimeout(render, 0); } };
+const chips = (v) => `<div class="chips">${v.map(([l, c]) => `<button type="button" class="chip-btn" data-act="fill" data-v="${(c / 100).toFixed(2)}">${l}</button>`).join('')}</div>`;
+const amtField = (name, max) => `<div class="amt-in big"><span>$</span><input name="${name}" inputmode="decimal" autocomplete="off" placeholder="0.00" required></div>${chips([['$1', 100], ['$5', 500], ['$10', 1000], ['All ' + fmt(max), max]].filter(x => x[1] > 0))}`;
+const SUMMARY_NAME = k => S.kids[k].name;
+function summarize(ev) {
+  if (!ev.length) return '<li>Nothing special happened — just quiet days.</li>';
+  const out = []; const al = ev.filter(e => e.kind === 'allowance');
+  if (al.length) { const days = [...new Set(al.map(e => e.day))]; out.push(`<li>💵 <b>Allowance paid ${plural(days.length, 'time')}</b> — ${fmt(S.settings.allowanceCents)} each to ${kidList().map(k => k.name).join(' and ')}, split how each kid chose.</li>`); }
+  const ints = ev.filter(e => e.kind === 'interest'); const pd = [...new Set(ints.map(e => e.day))];
+  for (const d of pd) { out.push(`<li>🌱 <b>Interest posted ${fmtDayShort(d)}</b><ul>${S.kidOrder.map(k => { const sp = ints.find(e => e.day === d && e.kid === k && e.bucket === 'spend'), sv = ints.find(e => e.day === d && e.kid === k && e.bucket === 'save'); return `<li>${SUMMARY_NAME(k)}: Spend +${fmt(sp ? sp.cents : 0)}, Save +${fmt(sv ? sv.cents : 0)}</li>`; }).join('')}</ul></li>`); }
+  if (pd.length) out.push('<li>📄 A new monthly statement is ready in each kid\'s app.</li>');
+  for (const e of ev.filter(e => e.kind === 'moveReady')) out.push(`<li>🎉 ${SUMMARY_NAME(e.kid)}'s ${fmt(e.cents)} Save withdrawal finished its ${S.settings.coolingDays}-day wait. ${SUMMARY_NAME(e.kid)} can confirm or cancel now.</li>`);
+  for (const e of ev.filter(e => e.kind === 'teaserEnded')) out.push(`<li>${SUMMARY_NAME(e.kid)}'s Save interest reached ${fmt(S.settings.teaserCapCents)} — Save now earns ${fmtPct(S.settings.saveAfterBps)} a month.</li>`);
+  return out.join('');
+}
+function deviceMenu() {
+  sheet(`<div class="sheet-h"><b>📱 This device</b><button class="x" data-act="closeSheet" aria-label="Close">×</button></div>
+  <p>${deviceLine()}</p>
+  <p class="today">Status: <b>${({ ok: '✓ Synced', syncing: '⟳ Syncing…', offline: '⚠️ Offline — will retry' })[syncState]}</b></p>
+  <div class="actions"><button class="btn primary" data-act="refreshNow">⟳ Refresh now</button><button class="btn" data-act="useDemo">🧪 Try the demo</button></div>
+  <button class="btn danger wide" data-act="forgetAsk">Forget this device</button>`);
+}
+function settingsMenu() {
+  if (ui.screen === 'parent') { closeSheet(); ui.ptab = 'settings'; scrollTo(0, 0); if (isReal()) refresh(); return; }
+  const theme = themeBlock();
+  if (isReal()) {
+    const st = ({ ok: 'Synced', syncing: 'Syncing…', offline: 'Can’t reach the bank — will retry' })[syncState] || syncState;
+    sheet(`<div class="sheet-h"><b>⚙️ Settings</b><button class="x" data-act="closeSheet" aria-label="Close">×</button></div>
+      ${theme}
+      <p class="muted">${deviceLine()}</p>
+      <p class="today">Status: <b>${esc(st)}</b></p>
+      <div class="actions"><button class="btn primary" data-act="refreshNow">⟳ Refresh now</button><button class="btn" data-act="useDemo">🧪 Try the demo</button></div>
+      <button class="btn danger wide" data-act="forgetAsk">Forget this device</button>`);
+    return true;
+  }
+  sheet(`<div class="sheet-h"><b>⚙️ Settings</b><button class="x" data-act="closeSheet" aria-label="Close">×</button></div>
+      ${theme}
+  <p class="demo-note">Demo only — these buttons speed up time so you can try allowance and interest.</p>
+  <p class="today">Pretend today: <b>${fmtDayLong(S.today)}</b></p>
+  <div class="actions"><button class="btn primary" data-act="ff" data-n="week">⏩ Fast-forward 1 week</button><button class="btn primary" data-act="ff" data-n="month">⏭️ Fast-forward 1 month</button></div>
+  <p class="fine">1 week pays an allowance. 1 month crosses the 1st, so interest posts and a statement appears. Try 2 weeks (tap twice) to finish a cooling-off wait.</p>
+  <div class="hintbox"><b>Demo logins</b><br>Cora <code>1111</code> · Amelia <code>2222</code> · Grown-ups <code>0000</code></div>
+  <button class="btn danger wide" data-act="resetAsk">↺ Reset demo</button>
+  ${dev && dev.real ? '<button class="btn wide" data-act="useReal">🐷 Back to our family bank</button>' : '<button class="btn wide" data-act="setupDevice">📱 Set up this device for real</button>'}`);
+  return true;
+}
+
+// ---------- talking to the bank (real mode) ----------
+let syncState = 'ok';
+let apiFeatures = {};
+const canGiveFromSave = () => !isReal() || !!(apiFeatures && apiFeatures.giveFromSave);
+const canPairQr = () => true;
+const pairLink = token => appUrl() + '?pair=' + encodeURIComponent(token);
+const fmtShort = c => String(c || '').replace(/\D/g, '').replace(/(\d{4})(\d{4})/, '$1 $2');
+async function loadFeatures() {
+  if (dev && dev.mode === 'demo') return;
+  const url = apiBase() + '/health';
+  try {
+    const r = await fetch(url, { cache: 'no-store' });
+    const j = await r.json();
+    apiFeatures = (j && j.features) || {};
+  } catch (e) {}
+}
+function demoCreatePair() {
+  const bytes = (crypto.getRandomValues ? crypto.getRandomValues(new Uint8Array(16)) : [0]);
+  const token = Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('') || Date.now().toString(16);
+  const short = String(Math.floor(Math.random() * 1e8)).padStart(8, '0');
+  return { token, short, expiresIn: 300 };
+}
+
+function setSync(st) {
+  syncState = st;
+  const fail = isReal() && st === 'offline';
+  const gear = document.getElementById('gear');
+  if (gear) { gear.classList.toggle('warn', fail); gear.setAttribute('aria-label', fail ? 'Settings — can’t sync' : 'Settings'); }
+  const err = document.getElementById('sync-err');
+  if (err) { err.hidden = !fail; err.textContent = fail ? 'Can’t sync' : ''; }
+}
+const newReqId = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now() + '-' + Math.random().toString(36).slice(2));
+async function apiCall(action, extra = {}) {
+  let res;
+  try {
+    // text/plain keeps this a "simple" request (no CORS preflight); the API parses it as JSON.
+    res = await fetch(apiBase() + '/api', { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ action, ...extra }), cache: 'no-store' });
+  } catch (e) { const er = new Error('Can’t reach the bank right now. Check the Wi-Fi and try again.'); er.code = 'offline'; throw er; }
+  let j; try { j = await res.json(); } catch (e) { const er = new Error('The bank sent back something odd. Try again in a moment.'); er.code = 'badresponse'; throw er; }
+  if (!j.ok) { const eo = j.error && typeof j.error === 'object' ? j.error : { code: j.error, message: j.message }; const er = new Error(eo.message || 'Something went wrong.'); er.code = eo.code || 'error'; throw er; }
+  return j;
+}
+const api = (action, extra = {}) => apiCall(action, { token: sess && sess.token, ...extra });
+// Demo mode runs the same actions against the local pretend bank.
+const DEMO = {
+  requestSpend: a => E.requestSpend(S, { kid: ui.kid, ...a }), requestMove: a => E.requestMove(S, { kid: ui.kid, ...a }),
+  confirmMove: a => E.confirmMove(S, a.id), cancelMove: a => E.cancelMove(S, a.id), spendToSave: a => E.spendToSave(S, { kid: ui.kid, ...a }),
+  addGoal: a => E.addGoal(S, { kid: ui.kid, ...a }), removeGoal: a => E.removeGoal(S, a.id), setSplit: a => E.setSplit(S, ui.kid, a.pct),
+  siblingSend: a => E.siblingSend(S, { from: ui.kid, ...a }), requestSibling: a => E.requestSibling(S, { from: ui.kid, ...a }), decideSibling: a => E.decideSibling(S, a.id, a.accept),
+  moveToGive: a => E.moveToGive(S, { kid: ui.kid, ...a }), requestGiftSpend: a => E.requestGiftSpend(S, { kid: ui.kid, ...a }), requestDonate: a => E.requestDonate(S, { kid: ui.kid, ...a }),
+  deposit: a => E.deposit(S, { ...a, note: a.memo, by: ui.parent.name }), withdraw: a => E.withdraw(S, { ...a, note: a.memo, by: ui.parent.name }),
+  decideRequest: a => E.decideRequest(S, a.id, a.approve, ui.parent.name, a.note), decideDonate: a => E.decideDonate(S, a.id, a.donate, ui.parent.name),
+  addGiftEnvelope: a => E.addGiftEnvelope(S, { ...a, by: ui.parent.name }), addToGive: a => E.addToGive(S, { ...a, by: ui.parent.name }),
+  updateSettings: a => E.updateSettings(S, a.patch), markPaid: a => E.markPaid(S, { ...a, by: ui.parent.name }), upsertCharity: a => E.upsertCharity(S, a), removeCharity: a => E.removeCharity(S, a.id),
+  setKidEmoji: a => E.setKidEmoji(S, ui.kid, a.emoji),
+  createChore: a => E.createChore(S, a, ui.parent.name), updateChore: a => E.updateChore(S, a.id, a), retireChore: a => E.retireChore(S, a.id), skipChore: a => E.skipChore(S, a.itemId, ui.parent.name),
+  approveChore: a => E.approveChore(S, a.itemId, ui.parent.name, a.cents), rejectChore: a => E.rejectChore(S, a.itemId, ui.parent.name, a.note),
+  completeChore: a => E.completeChore(S, a.itemId, ui.kid), uncompleteChore: a => E.uncompleteChore(S, a.itemId, ui.kid),
+};
+async function act(name, args) {
+  if (!isReal()) { const f = DEMO[name]; if (!f) throw new Error('That only works in the real bank.'); return f(args); }
+  if (ui.busy) throw new Error('Hang on — still saving the last thing…');
+  ui.busy = true; setSync('syncing');
+  const reqId = newReqId();
+  try {
+    let res;
+    try { res = await api(name, { args, reqId }); }
+    catch (e) { if (e.code !== 'offline') throw e; await new Promise(r => setTimeout(r, 1500)); res = await api(name, { args, reqId }); }
+    S = res.state; setSync('ok'); return res.result || {};
+  } catch (e) { setSync(e.code === 'offline' ? 'offline' : 'ok'); throw e; }
+  finally { ui.busy = false; }
+}
+function handleErr(err) {
+  const code = err && err.code;
+  if (code === 'session' && isReal()) { sess = null; setJSON(SESSION_KEY, null); S = profileState(profiles); ui.screen = 'home'; ui.kid = null; ui.parent = null; closeSheet(); toast('Please sign in again 🔒', true); return; }
+  if (code === 'device' && isReal()) { forgetDevice(); closeSheet(); toast('This device was removed from the family bank. A grown-up can set it up again.', true); return; }
+  toast((err && err.message) || 'Something went wrong', true);
+}
+async function realLogin() {
+  const pin = ui.pin;
+  if (!dev || !dev.deviceToken) { ui.pin = ''; ui.pinErr = 'This device is not set up for kids yet.'; render(); return true; }
+  ui.busy = true; setSync('syncing'); render();
+  try {
+    const res = await apiCall('loginKid', { args: { deviceToken: dev.deviceToken, kid: ui.kid, pin } });
+    sess = { token: res.token, role: 'kid', kid: res.kid, ttl: res.ttl, exp: Date.now() + (res.ttl - 60) * 1000 }; setJSON(SESSION_KEY, sess);
+    S = res.state; ui.pin = ''; ui.pinErr = ''; setSync('ok');
+    ui.screen = 'kid'; ui.tab = 'home'; ui.stmt = null;
+  } catch (e) {
+    ui.pin = ''; setSync(e.code === 'offline' ? 'offline' : 'ok');
+    if (e.code === 'device') { ui.busy = false; handleErr(e); render(); return true; }
+    ui.pinErr = e.message || 'Oops, try again';
+  } finally { ui.busy = false; }
+  render(); return true;
+}
+function forgetDevice() {
+  dev = null; sess = null; profiles = null; ui.familyName = ''; ui.identities = null;
+  [DEVICE_KEY, SESSION_KEY, PROFILES_KEY, PASS_LEN_KEY].forEach(k => setJSON(k, null));
+  S = load(); ui.screen = 'welcome'; ui.kid = null; ui.parent = null; ui.pKid = null; setSync('ok');
+}
+async function refreshProfiles() {
+  if (!isReal() || !dev.deviceToken) return;
+  try {
+    const res = await apiCall('deviceProfiles', { args: { deviceToken: dev.deviceToken } });
+    profiles = res.profiles; ui.familyName = res.familyName || ''; setJSON(PROFILES_KEY, { ...profiles, familyName: ui.familyName });
+    if (!sess) { S = profileState(profiles); safeRender(); }
+    if (syncState === 'offline') setSync('ok');
+  } catch (e) { if (e.code === 'device') { handleErr(e); render(); } else if (e.code === 'offline') setSync('offline'); }
+}
+let refreshing = false;
+async function refresh() {
+  if (!isReal() || ui.busy || refreshing) return;
+  if (!sess) return refreshProfiles();
+  refreshing = true; setSync('syncing');
+  try {
+    const res = await api('state'); S = res.state; setSync('ok');
+    if (sess.role === 'kid') { if (ui.screen !== 'kid') { ui.kid = sess.kid; ui.screen = 'kid'; ui.tab = 'home'; } }
+    else if (ui.screen !== 'parent' && ui.screen !== 'setup' && ui.screen !== 'pair' && ui.screen !== 'board') { ui.parent = S.parents.find(p => p.id === sess.parent); ui.screen = 'parent'; ui.ptab = ui.ptab || 'overview'; }
+    else if (!ui.parent || !S.parents.find(p => p.id === ui.parent.id)) ui.parent = S.parents.find(p => p.id === sess.parent) || ui.parent;
+    sess.exp = Date.now() + ((sess.ttl || (sess.role === 'kid' ? 6 * 3600 : 3600)) - 60) * 1000; setJSON(SESSION_KEY, sess);
+    safeRender();
+  } catch (e) { setSync(e.code === 'offline' ? 'offline' : 'ok'); if (e.code === 'session' || e.code === 'device') { handleErr(e); render(); } }
+  finally { refreshing = false; }
+}
+function safeRender() {
+  const typing = document.activeElement && document.activeElement.matches && document.activeElement.matches('input, select, textarea');
+  if ($('#sheet-root').innerHTML || typing) { ui.dirty = true; return; }
+  render();
+}
+
+// ---------- form handlers ----------
+function amt(fd, name) { const c = E.parseCents(fd.get(name)); if (c === null || c <= 0) throw new Error('Type an amount like 5 or 5.50'); return c; }
+const forms = {
+  async chore(fd) {
+    const cents = E.parseCents(fd.get('amt')); if (cents === null || cents <= 0) throw new Error('Type a payout like 1 or 1.50');
+    const kids = kidList().filter(k => fd.get('kid_' + k.id) === 'on').map(k => k.id); if (!kids.length) throw new Error('Pick at least one kid.');
+    const kind = String(fd.get('kind')), schedule = { kind };
+    if (kind === 'days') schedule.days = [0, 1, 2, 3, 4, 5, 6].filter(d => fd.get('dow_' + d) === 'on');
+    if (kind === 'once') schedule.date = String(fd.get('date') || '');
+    const args = { title: String(fd.get('title') || '').trim(), notes: String(fd.get('notes') || '').trim(), cents, bucket: String(fd.get('bucket')), kids, schedule, dueTime: String(fd.get('due') || '') || null };
+    const id = fd.get('id');
+    if (id) await act('updateChore', { id: +id, ...args }); else await act('createChore', args);
+    closeSheet(); toast(id ? 'Chore saved ✓' : 'Chore added ✓');
+  },
+  async choreNote(fd) { await act('rejectChore', { itemId: String(fd.get('item')), note: String(fd.get('note') || '').trim() }); closeSheet(); if (ui.screen === 'board') await loadBoard(); toast('Sent back to do again'); },
+  async spendReq(fd) { await act('requestSpend', { cents: amt(fd, 'amt'), what: String(fd.get('what') || '').trim() }); closeSheet(); toast('Request sent! A grown-up will take a look 💌'); },
+  async moveSave(fd) { await act('requestMove', { cents: amt(fd, 'amt') }); closeSheet(); toast('Started the ' + S.settings.coolingDays + '-day wait ⏳'); },
+  async moveSpend(fd) { const c = amt(fd, 'amt'); await act('spendToSave', { cents: c }); closeSheet(); toast('Moved ' + fmt(c) + ' to Save 🐷'); },
+  async goal(fd) { await act('addGoal', { name: String(fd.get('name') || '').trim(), cents: amt(fd, 'amt'), emoji: fd.get('emoji') }); closeSheet(); toast('Goal added 🎯'); },
+  async pMoney(fd) {
+    const a = fd.get('action'), args = { kid: fd.get('kid'), bucket: fd.get('bucket'), type: fd.get('type'), cents: amt(fd, 'amt'), memo: String(fd.get('note') || '').trim() };
+    ui.pMoney = { kid: args.kid, action: a }; await act(a === 'deposit' ? 'deposit' : 'withdraw', args);
+    closeSheet(); toast((a === 'deposit' ? 'Deposited ' : 'Withdrew ') + fmt(args.cents) + (a === 'deposit' ? ' for ' : ' from ') + S.kids[args.kid].name);
+  },
+  async rules(fd) {
+    await act('updateSettings', { patch: readRules(fd) });
+    toast('Money rules saved ✓');
+  },
+  async settings(fd) {
+    const g = (n, f) => { const v = f(fd.get(n)); if (v === null) throw new Error('Check the numbers — use plain numbers like 5 or 0.8'); return v; };
+    const capRaw = String(fd.get('mcap') || '').trim();
+    const mcap = capRaw === '' ? 0 : E.parseCents(capRaw);
+    if (mcap === null || mcap < 0) throw new Error('Match cap should be like 20 or 0');
+    await act('updateSettings', { patch: { allowanceCents: g('allow', E.parseCents), allowanceDow: +fd.get('dow'), spendAprBps: g('spend', E.parseBps), saveTeaserBps: g('teaser', E.parseBps), saveAfterBps: g('after', E.parseBps), teaserCapCents: g('cap', E.parseCents), matchBps: +fd.get('match'), matchCapCents: mcap } });
+    toast('Settings saved ✓');
+  },
+  async sibSend(fd) { const sis = sister(ui.kid); await act('siblingSend', { to: sis.id, cents: amt(fd, 'amt'), note: String(fd.get('note') || '').trim() }); closeSheet(); toast('Sent to ' + sis.name + ' 💌'); },
+  async sibAsk(fd) { const sis = sister(ui.kid); await act('requestSibling', { to: sis.id, cents: amt(fd, 'amt'), what: String(fd.get('what') || '').trim() }); closeSheet(); toast('Asked ' + sis.name + ' 💌'); },
+  async toGive(fd) { const from = fd.get('from'); await act('moveToGive', { fromBucket: from, cents: amt(fd, 'amt') }); closeSheet(); toast('Moved to Give 💛'); },
+  async giftSpend(fd) { await act('requestGiftSpend', { envId: +fd.get('env'), cents: amt(fd, 'amt'), what: String(fd.get('what') || '').trim() }); closeSheet(); toast('Request sent — a grown-up will take a look 🎁'); },
+  async donate(fd) { await act('requestDonate', { charityId: fd.get('cid'), cents: amt(fd, 'amt'), fromBucket: fd.get('from') || 'give' }); closeSheet(); toast('Asked a grown-up to donate 💛'); },
+  async giftEnv(fd) { const kid = fd.get('kid'), forKid = fd.get('forKid'); await act('addGiftEnvelope', { kid, forKid, occasion: String(fd.get('occasion') || '').trim(), cents: amt(fd, 'amt') }); closeSheet(); toast('Gift envelope added for ' + S.kids[kid].name + ' (hidden from ' + S.kids[forKid].name + ')'); },
+  async addGive(fd) { await act('addToGive', { kid: fd.get('kid'), cents: amt(fd, 'amt') }); closeSheet(); toast('Added to ' + S.kids[fd.get('kid')].name + "'s Give 💛"); },
+  async pairCode(fd) {
+    const short = String(fd.get('short') || '').replace(/\D/g, '');
+    if (short.length !== 8) throw new Error('Type the 8-digit code from the other device.');
+    await redeemAndConnect({ short });
+  },
+  async devAuth(fd) {
+    const res = await apiCall('authDev', { args: { email: String(fd.get('email') || '').trim(), name: String(fd.get('name') || '').trim() } });
+    await afterParentAuth(res);
+  },
+  async sendInvite(fd) {
+    const email = String(fd.get('email') || '').trim();
+    const res = await api('sendInvite', { args: { email, name: String(fd.get('name') || '').trim() } });
+    toast('Invite sent to ' + res.result.sentTo + ' ✉️');
+    document.querySelectorAll('form[data-form="sendInvite"]').forEach(f => f.reset());
+  },
+  async createFamily(fd) {
+    if (!ui.signup) throw new Error('Please sign in again first.');
+    ui.busy = true; render();
+    try {
+      const res = await apiCall('createFamily', { args: { signupToken: ui.signup.token, name: String(fd.get('name') || '').trim(), parentName: String(fd.get('parentName') || '').trim() } });
+      clearSignup();
+      await startParentSession(res);
+      ui.screen = 'setup'; ui.setupStep = 'kids'; toast('Your family bank is created 🎉');
+    } finally { ui.busy = false; }
+  },
+  async addKid(fd) {
+    const f = kidFields(fd, true);
+    const res = await api('addKid', { args: f });
+    if (res.state) S = res.state;
+    closeSheet(); toast(f.name + ' is added 🎉');
+  },
+  async editKid(fd) {
+    const f = kidFields(fd, false);
+    const res = await api('editKid', { args: { kid: fd.get('kid'), ...f } });
+    if (res.state) S = res.state;
+    closeSheet(); toast('Saved ✓');
+  },
+  async kidPin(fd) {
+    const pin = String(fd.get('pin') || ''); if (!/^\d{4}$/.test(pin)) throw new Error('Kid PINs are exactly 4 numbers.');
+    await act('setKidPin', { kid: fd.get('kid'), pin }); toast('New PIN saved for ' + S.kids[fd.get('kid')].name + ' 🔑');
+  },
+  async myPass(fd) {
+    const a = String(fd.get('p1') || ''), b = String(fd.get('p2') || '');
+    if (!/^\d{6,12}$/.test(a)) throw new Error('Use 6 to 12 numbers.'); if (a !== b) throw new Error('Those two don’t match.');
+    await act('setPasscode', { passcode: a }); toast('Your passcode is changed 🔒');
+  },
+  async charity(fd) { await act('upsertCharity', { id: fd.get('id') || undefined, name: String(fd.get('name') || '').trim(), emoji: fd.get('emoji'), blurb: String(fd.get('blurb') || '').trim() }); closeSheet(); toast('Saved'); },
+};
+
+// ---------- actions ----------
+const A = {
+  openChoreList() { ui.ptab = 'chores'; ui.pKid = null; scrollTo(0, 0); },
+  choreAdd() { choreSheet(null); return true; },
+  choreEdit(el) { const c = (S.chores || []).find(x => String(x.id) === el.dataset.id); if (c) choreSheet(c); return true; },
+  choreRetireAsk(el) { const c = (S.chores || []).find(x => String(x.id) === el.dataset.id); if (!c) return true; sheet(`<div class="sheet-h"><b>Retire “${esc(c.title)}”?</b><button class="x" data-act="closeSheet" aria-label="Close">×</button></div><p>It stops showing up for the kids. Anything already checked off can still be approved, and past payouts stay in the history.</p><div class="actions"><button class="btn danger" data-act="choreRetire" data-id="${c.id}">Retire chore</button><button class="btn" data-act="closeSheet">Keep it</button></div>`); return true; },
+  async choreRetire(el) { await act('retireChore', { id: +el.dataset.id }); closeSheet(); toast('Chore retired'); },
+  async choreSkip(el) { await act('skipChore', { itemId: el.dataset.i }); toast('Skipped for today'); },
+  async choreDone(el) { await act('completeChore', { itemId: el.dataset.i }); toast('Nice work! A grown-up will check it ✓'); },
+  async choreUndo(el) { await act('uncompleteChore', { itemId: el.dataset.i }); },
+  async choreApprove(el) { const r = await act('approveChore', { itemId: el.dataset.i, cents: +el.dataset.c }); toast('Approved · paid ' + fmt(+el.dataset.c) + ' ✓'); if (ui.screen === 'board') await loadBoard(); },
+  choreNo(el) { sheet(`<div class="sheet-h"><b>Not quite</b><button class="x" data-act="closeSheet" aria-label="Close">×</button></div><form data-form="choreNote" class="form"><input type="hidden" name="item" value="${esc(el.dataset.i)}"><label>Tell them what to fix <small>(optional)</small></label><input name="note" maxlength="140" placeholder="Under the pillows too"><p class="form-err" role="alert"></p><button class="btn primary wide" type="submit">Send back</button></form>`); return true; },
+  openBoard() { ui.screen = 'board'; ui.boardMode = !parentIn(); ui.board = null; ui.boardErr = ''; loadBoard(); scrollTo(0, 0); },
+  closeBoard() { if (parentIn()) { ui.screen = 'parent'; ui.ptab = 'overview'; } else { ui.boardMode = false; ui.screen = 'home'; } scrollTo(0, 0); },
+  boardKid(el) { if (parentIn()) return true; ui.boardMode = true; A.pickKid(el); },
+  toggleKitchen(el) { try { localStorage.setItem(KITCHEN_KEY, el.checked ? '1' : '0'); } catch (e) {} toast(el.checked ? 'This iPad opens the family board first' : 'Back to the normal start screen'); },
+  home() { if (isReal() && sess) { const t = sess.token; apiCall('logout', { token: t }).catch(() => {}); sess = null; ui.identities = null; setJSON(SESSION_KEY, null); S = profileState(profiles); refreshProfiles(); } if (isReal() && !dev.deviceToken) { ui.screen = 'welcome'; ui.parent = null; ui.pKid = null; return; } ui.parentPick = null; ui.charity = null; ui.screen = 'home'; ui.kid = null; ui.parent = null; ui.pKid = null; ui.stmt = null; ui.pin = ''; ui.pinErr = ''; ui.tab = 'home'; ui.ptab = 'overview'; ui.more = {}; ui.projMode = 'save'; ui.weeklySave = null; },
+  pickKid(el) { ui.kid = el.dataset.k; ui.screen = 'pin'; ui.pin = ''; ui.pinErr = ''; },
+  parentLogin() { ui.screen = isReal() ? 'parentSignIn' : 'parentCode'; ui.pin = ''; ui.pinErr = ''; },
+  async appleSignIn() { await appleSignIn(); },
+  startTour(el) { startTour(el.dataset.id === 'kid' ? 'kid' : 'parent'); return true; },
+  tourNext() { const T = ui.tour; if (!T) return true; tourGo(1); return true; },
+  tourBack() { tourGo(-1); return true; },
+  tourSkip() { endTour(false); return true; },
+  async linkApple() { await linkApple(); },
+  async setupNext(el) { ui.setupStep = el.dataset.to; if (ui.setupStep === 'invite' && !ui.inviteRec) { render(); ui.inviteRec = (await api('createInvite')).result; } scrollTo(0, 0); },
+  setupFinish() { ui.screen = 'parent'; ui.ptab = 'overview'; ui.setupStep = ''; ui.inviteRec = null; scrollTo(0, 0); },
+  addKidSheet() { sheet(`<div class="sheet-h"><b>Add a kid</b><button class="x" data-act="closeSheet" aria-label="Close">×</button></div>${kidForm(null)}`); return true; },
+  editKidSheet(el) { const k = S.kids[el.dataset.k]; if (!k) return true; sheet(`<div class="sheet-h"><b>Edit ${esc(k.name)}</b><button class="x" data-act="closeSheet" aria-label="Close">×</button></div>${kidForm(k, { form: 'editKid' })}`); return true; },
+  async inviteSheet() {
+    const rec = (await api('createInvite')).result;
+    sheet(`<div class="sheet-h"><b>Invite a grown-up</b><button class="x" data-act="closeSheet" aria-label="Close">×</button></div>${inviteBlock(rec)}`);
+    drawInviteQr(); return true;
+  },
+  async shareInvite(el) {
+    const url = el.dataset.link;
+    try { if (navigator.share) { await navigator.share({ title: 'Join our Piggy Bank', text: 'Join our family Piggy Bank:', url }); return true; } } catch (e) { if (e && e.name === 'AbortError') return true; }
+    return A.copyInvite(el);
+  },
+  async copyInvite(el) { try { await navigator.clipboard.writeText(el.dataset.link); toast('Link copied 📋'); } catch (e) { toast('Copy this link: ' + el.dataset.link); } return true; },
+  pickParent(el) {
+    const p = S.parents.find(p => p.id === el.dataset.p);
+    if (isReal()) { ui.parentPick = p; ui.screen = 'parentCode'; ui.pin = ''; ui.pinErr = ''; return; }
+    ui.parent = p; ui.screen = 'parent'; ui.ptab = 'overview';
+  },
+  key(el) { return pinEntry(el.dataset.v); },
+  tab(el) { ui.tab = el.dataset.t; ui.stmt = null; ui.charity = null; scrollTo(0, 0); },
+  ptab(el) { ui.ptab = el.dataset.t; scrollTo(0, 0); },
+  openPKid(el) { ui.pKid = el.dataset.k; ui.tab = 'home'; ui.stmt = null; ui.charity = null; ui.weeklySave = null; ui.pMoney = { ...(ui.pMoney || {}), kid: el.dataset.k }; scrollTo(0, 0); },
+  closePKid() { ui.pKid = null; ui.tab = 'home'; ui.stmt = null; ui.charity = null; ui.weeklySave = null; ui.ptab = 'overview'; scrollTo(0, 0); },
+  parentHome() { ui.pKid = null; ui.tab = 'home'; ui.stmt = null; ui.charity = null; ui.ptab = 'overview'; scrollTo(0, 0); },
+  more(el) { ui.more[el.dataset.k] = true; },
+  async split(el) { if (ui.busy) return true; const k = S.kids[ui.kid], pct = Math.max(0, Math.min(100, k.savePct + +el.dataset.d)); if (isReal()) { k.savePct = pct; render(); } await act('setSplit', { pct }); },
+  askSpend() { const k = ui.kid; sheet(`<div class="sheet-h"><b>🛍️ Can I spend…?</b><button class="x" data-act="closeSheet">×</button></div><form data-form="spendReq" class="form"><label>How much?</label>${amtField('amt', bal(k, 'spend'))}<label>What for?</label><input name="what" maxlength="40" placeholder="Slime, a book, ice cream…" required><p class="form-err" role="alert"></p><p class="fine">You have ${fmt(bal(k, 'spend'))} in Spend. A grown-up has to say yes.</p><button class="btn primary wide" type="submit">Send request</button></form>`); return true; },
+  toSave() { const k = ui.kid; sheet(`<div class="sheet-h"><b>🐷 Move to Save</b><button class="x" data-act="closeSheet">×</button></div><form data-form="moveSpend" class="form"><label>How much?</label>${amtField('amt', bal(k, 'spend'))}<p class="form-err" role="alert"></p><p class="fine">Moving to Save is instant. Save earns interest each month.</p><button class="btn primary wide" type="submit">Move it</button></form>`); return true; },
+  askMove() { const k = ui.kid, max = E.movableSave(S, k); sheet(`<div class="sheet-h"><b>⏳ Move Save → Spend</b><button class="x" data-act="closeSheet">×</button></div><form data-form="moveSave" class="form"><label>How much?</label>${amtField('amt', max)}<p class="form-err" role="alert"></p><p class="info">You'll wait <b>${S.settings.coolingDays} days</b> (until ${fmtDay(S.today + S.settings.coolingDays)}). The money stays in Save and keeps earning. Then you pick: move it or cancel.</p><button class="btn primary wide" type="submit">Start the wait</button></form>`); return true; },
+  newGoal() { sheet(`<div class="sheet-h"><b>🎯 New goal</b><button class="x" data-act="closeSheet">×</button></div><form data-form="goal" class="form"><label>Pick a picture</label><div class="emojis">${['🦄', '🎮', '🎨', '🧸', '🚲', '📚', '🎧', '🏰', '⚽', '🐶', '🧩', '⭐'].map((e, i) => `<label><input type="radio" name="emoji" value="${e}" ${i === 0 ? 'checked' : ''}><span>${e}</span></label>`).join('')}</div><label>What are you saving for?</label><input name="name" maxlength="28" placeholder="New bike" required><label>How much does it cost?</label><div class="amt-in big"><span>$</span><input name="amt" inputmode="decimal" autocomplete="off" placeholder="0.00" required></div><p class="form-err" role="alert"></p><button class="btn primary wide" type="submit">Add goal</button></form>`); return true; },
+  async delGoal(el) { await act('removeGoal', { id: +el.dataset.g }); toast('Goal removed'); },
+  async confirmMove(el) { const m = S.moves.find(x => x.id === +el.dataset.m); await act('confirmMove', { id: m.id }); toast('Moved ' + fmt(m.cents) + ' to Spend ✅'); },
+  async cancelMove(el) { await act('cancelMove', { id: +el.dataset.m }); toast('Okay — it stays in Save 🐷'); },
+  openStmt(el) { ui.stmt = el.dataset.key; scrollTo(0, 0); },
+  closeStmt() { ui.stmt = null; },
+  print() { window.print(); return true; },
+  async decide(el) { const ok = el.dataset.ok === '1'; const r = S.requests.find(x => x.id === +el.dataset.r); await act('decideRequest', { id: +el.dataset.r, approve: ok, note: ok ? '' : 'Maybe later!' }); toast(ok ? (r && r.kind === 'gift' ? 'Approved — taken from the gift envelope 🎁' : 'Approved — taken from Spend ✅') : 'Declined (kid sees “Not this time”)'); },
+  payOut(el) {
+    const cid = el.dataset.c; const r = E.readyToDonate(S).find(x => String(x.charityId) === String(cid)); if (!r) return true;
+    const ch = (S.charities || []).find(c => String(c.id) === String(cid)) || { id: cid };
+    const url = E.donateUrl(ch, r.cents);
+    ui.payConfirm = { charityId: cid, cents: r.cents, name: r.name, emoji: r.emoji, url };
+    try { window.open(url, '_blank', 'noopener'); } catch (e) {}
+    showPayConfirm(); return true;
+  },
+  async paidYes() {
+    const pc = ui.payConfirm; if (!pc) return true;
+    await act('markPaid', { charityId: pc.charityId, cents: pc.cents });
+    ui.payConfirm = null; closeSheet(); toast('Marked paid. Thank you for giving 💛'); return;
+  },
+  paidNot() { ui.payConfirm = null; closeSheet(); toast('No problem — it stays in Ready to donate'); return true; },
+  async decideDon(el) { const ok = el.dataset.ok === '1'; await act('decideDonate', { id: +el.dataset.d, donate: ok }); toast(ok ? 'Approved — it\'s in Ready to donate' : 'Donation cancelled'); },
+  async decideSib(el) { const ok = el.dataset.ok === '1'; await act('decideSibling', { id: +el.dataset.r, accept: ok }); toast(ok ? 'Paid your sister 💌' : 'Okay, not this time'); },
+  sibSend() { const sis = sister(ui.kid), max = bal(ui.kid, 'spend'); sheet(`<div class="sheet-h"><b>💌 Send to ${esc(sis.name)}</b><button class="x" data-act="closeSheet">×</button></div><form data-form="sibSend" class="form"><label>How much? <small>from Spend, instant</small></label>${amtField('amt', max)}<label>What's it for? <small>(optional)</small></label><input name="note" maxlength="40" placeholder="For sharing stickers"><p class="form-err" role="alert"></p><p class="info">This comes out of your Spend right away and shows up in ${esc(sis.name)}'s Spend.</p><button class="btn primary wide" type="submit">Send to ${esc(sis.name)}</button></form>`); return true; },
+  sibAsk() { const sis = sister(ui.kid); sheet(`<div class="sheet-h"><b>💌 Ask ${esc(sis.name)} to pay you</b><button class="x" data-act="closeSheet">×</button></div><form data-form="sibAsk" class="form"><label>How much?</label>${amtField('amt', 2000)}<label>What for?</label><input name="what" maxlength="40" placeholder="Ice cream I bought you" required><p class="form-err" role="alert"></p><p class="fine">${esc(sis.name)} can accept or decline. A grown-up does not have to approve it.</p><button class="btn primary wide" type="submit">Send the ask</button></form>`); return true; },
+  toGive(el) { const from = el.dataset.from, max = from === 'save' ? E.movableSave(S, ui.kid) : bal(ui.kid, from); sheet(`<div class="sheet-h"><b>💛 Move ${from === 'save' ? 'Save' : 'Spend'} → Give</b><button class="x" data-act="closeSheet">×</button></div><form data-form="toGive" class="form"><input type="hidden" name="from" value="${from}"><label>How much?</label>${amtField('amt', max)}<p class="form-err" role="alert"></p><p class="info">${from === 'save' ? 'This leaves Save right away and <b>stops earning interest</b>.' : 'This leaves Spend right away.'} Grown-ups can match money you give from your own money.</p><button class="btn primary wide" type="submit">Move to Give</button></form>`); return true; },
+  askGift(el) { const env = S.envelopes.find(e => e.id === +el.dataset.e), who = S.kids[env.forKid], max = E.envBalance(S, env.id); sheet(`<div class="sheet-h"><b>🎁 Spend from ${esc(env.title)}</b><button class="x" data-act="closeSheet">×</button></div><form data-form="giftSpend" class="form"><input type="hidden" name="env" value="${env.id}"><label>How much?</label>${amtField('amt', max)}<label>What is the gift?</label><input name="what" maxlength="40" placeholder="A dinosaur book" required><p class="form-err" role="alert"></p><p class="info">A grown-up has to say yes. ${esc(who.name)} won't see this envelope.</p><button class="btn primary wide" type="submit">Ask to spend it</button></form>`); return true; },
+  openCharity(el) { ui.charity = el.dataset.id; ui.tab = 'give'; scrollTo(0, 0); },
+  backGive() { ui.charity = null; ui.tab = 'give'; scrollTo(0, 0); },
+  openCharitySite(el) { const u = el.dataset.url; if (u) window.open(u, '_blank', 'noopener'); return true; },
+  startDonate(el) {
+    const raw = (S.charities || []).find(c => String(c.id) === String(el.dataset.id || ui.charity));
+    const ch = E.enrichCharity(raw); if (!ch) return true;
+    const give = E.giveSplit(S, ui.kid);
+    const spend = bal(ui.kid, 'spend'), save = E.movableSave(S, ui.kid);
+    const directOk = canGiveFromSave();
+    const sources = [
+      ['give', '💛 Give envelope', give.total, true, 'Already set aside for giving'],
+      ['spend', '💸 Spend', spend, directOk, directOk ? 'Leaves Spend right away' : 'Needs a bank update from a grown-up'],
+      ['save', '🐷 Save', save, directOk, directOk ? 'Leaves Save right away — no 14-day wait' : 'Needs a bank update from a grown-up'],
+    ];
+    if (give.total <= 0 && spend <= 0 && save <= 0) { toast('Add some money to Spend, Save, or Give first.', true); return true; }
+    const def = sources.find(x => x[3] && x[2] > 0) || sources[0];
+    const preview = (cents, from) => {
+      const kidC = from === 'give' ? Math.min(cents, give.fromKid) : cents;
+      const par = from === 'give' ? Math.max(0, cents - kidC) : 0;
+      const match = E.matchEstimate(S, ui.kid, kidC);
+      return E.donationCaption({ cents, kidCents: kidC, parentGiveCents: par, matchCents: match, charityName: ch.name }, 'a grown-up');
+    };
+    const radios = sources.map(([id, label, max, ok]) => `<label class="src ${!ok || max <= 0 ? 'off' : ''}"><input type="radio" name="from" value="${id}" ${id === def[0] ? 'checked' : ''} ${!ok || max <= 0 ? 'disabled' : ''}><span><b>${label}</b> ${fmt(max)}</span></label>`).join('');
+    sheet(`<div class="sheet-h"><b>💛 Give to ${esc(ch.name)}</b><button class="x" data-act="closeSheet">×</button></div>
+      <form data-form="donate" class="form"><input type="hidden" name="cid" value="${esc(ch.id)}">
+      <label>Give from</label><div class="src-list">${radios}</div>
+      ${directOk ? '' : '<p class="fine">Giving straight from Spend or Save needs a grown-up to update the bank. You can still move money into Give first, then donate.</p>'}
+      <label>How much?</label><div id="don-amt">${amtField('amt', def[2])}</div>
+      <p class="info" id="don-preview">${def[2] ? esc(preview(Math.min(def[2], 500) || def[2], def[0])) : ''}</p>
+      <p class="form-err" role="alert"></p>
+      <p class="fine" id="don-note">${def[4]}. A grown-up says yes, then pays the charity for real. Grown-ups can match money you give from your own money.</p>
+      <button class="btn primary wide" type="submit">Ask to donate</button></form>`);
+    const form = document.querySelector('#sheet-root form[data-form=donate]');
+    let lastFrom = def[0];
+    const refresh = ev => {
+      const from = (form.querySelector('input[name=from]:checked') || {}).value || 'give';
+      const src = sources.find(x => x[0] === from) || def;
+      if (from !== lastFrom) {
+        lastFrom = from;
+        const box = document.getElementById('don-amt');
+        const prev = form.querySelector('input[name=amt]') && form.querySelector('input[name=amt]').value;
+        if (box) box.innerHTML = amtField('amt', src[2]);
+        const inp2 = form.querySelector('input[name=amt]');
+        if (inp2 && prev) inp2.value = prev;
+      }
+      const inp = form.querySelector('input[name=amt]');
+      const c = E.parseCents(inp && inp.value);
+      const p = document.getElementById('don-preview');
+      const n = document.getElementById('don-note');
+      if (p && c && c > 0) p.textContent = preview(c, from);
+      if (n) n.textContent = src[4] + '. A grown-up says yes, then pays the charity for real. Grown-ups can match money you give from your own money.';
+    };
+    form.addEventListener('input', refresh);
+    form.addEventListener('change', refresh);
+    return true;
+  },
+  pickCharity(el) { return A.openCharity(el); },
+  editCharity(el) {
+    const c = el.dataset.id ? E.enrichCharity(S.charities.find(x => String(x.id) === String(el.dataset.id))) : { name: '', emoji: '💛', blurb: '' };
+    sheet(`<div class="sheet-h"><b>${c.id ? 'Edit a place to give' : 'New place to give'}</b><button class="x" data-act="closeSheet">×</button></div>
+      <form data-form="charity" class="form">${c.id ? `<input type="hidden" name="id" value="${esc(c.id)}">` : ''}
+      <label>Picture</label><div class="emojis">${['🐾','🍋','🌟','📚','🍎','🏞️','💛','🌳','🏥','🎨','⭐'].map(e => `<label><input type="radio" name="emoji" value="${e}" ${e === (c.emoji || '💛') ? 'checked' : ''}><span>${e}</span></label>`).join('')}</div>
+      <label>Name</label><input name="name" maxlength="40" value="${esc(c.name || '')}" required>
+      <label>Kid-friendly description</label><input name="blurb" maxlength="120" value="${esc(c.blurb || '')}" placeholder="They help kids in a simple way." required>
+      <p class="form-err" role="alert"></p><button class="btn primary wide" type="submit">Save card</button></form>`);
+    return true;
+  },
+  async delCharity(el) { await act('removeCharity', { id: el.dataset.id }); toast('Removed'); },
+
+  pAction(el) { const f = el.closest('form'), fd = new FormData(f); ui.pMoney = { kid: fd.get('kid'), action: fd.get('action') }; },
+  openDeposit() { moneySheet({ action: 'deposit', kid: ui.pKid || (ui.pMoney && ui.pMoney.kid) }); return true; },
+  openChores() { moneySheet({ action: 'deposit', type: 'chores', kid: ui.pKid || (ui.pMoney && ui.pMoney.kid) }); return true; },
+  openWithdraw() { moneySheet({ action: 'withdraw', kid: ui.pKid || (ui.pMoney && ui.pMoney.kid) }); return true; },
+  openGiftEnv() { giftEnvSheet(); return true; },
+  openAddGive() { addGiveSheet(); return true; },
+  fill(el) { const i = el.closest('form').querySelector('input[name=amt]'); i.value = el.dataset.v; i.focus(); return true; },
+  demoMenu() { return settingsMenu(); },
+  settingsMenu() { return settingsMenu(); },
+  useDemo() { closeSheet(); const real = isReal() ? { ...dev, real: undefined } : (dev && dev.real) || null; if (sess) A.home(); dev = { mode: 'demo', real }; setJSON(DEVICE_KEY, dev); sess = null; S = load(); persist(); ui.screen = 'home'; setSync('ok'); toast('Demo mode — pretend money 🧪'); },
+  useReal() { closeSheet(); if (!dev || !dev.real) return A.setupDevice(); dev = { mode: 'real', ...dev.real }; setJSON(DEVICE_KEY, dev); profiles = getJSON(PROFILES_KEY); S = profileState(profiles); ui.kid = null; ui.parent = null; ui.screen = 'home'; refreshProfiles(); },
+  setupDevice() { closeSheet(); stopScan(); ui.screen = 'welcome'; ui.kid = null; ui.parent = null; },
+  backSettings() { stopPairClock(); ui.screen = 'parent'; ui.ptab = 'settings'; ui.pair = null; },
+  scanDevice() { ui.screen = 'scan'; },
+  async addDevice() {
+    if (isReal() && !canPairQr()) { toast('Adding a device by QR needs a bank update from a grown-up.', true); return true; }
+    await startPair();
+  },
+  async refreshPair() { await startPair(); return true; },
+
+  refreshNow() { closeSheet(); refresh(); return true; },
+  forgetAsk() { sheet(`<div class="sheet-h"><b>Forget this device?</b><button class="x" data-act="closeSheet">×</button></div><p>This signs out and disconnects this device. The bank itself is not changed. A grown-up can set it up again with a new code.</p><div class="actions"><button class="btn danger" data-act="forget">Forget it</button><button class="btn" data-act="closeSheet">Cancel</button></div>`); return true; },
+  forget() { closeSheet(); if (sess) apiCall('logout', { token: sess.token }).catch(() => {}); forgetDevice(); passLenIgnore.clear(); toast('This device is forgotten'); },
+  async jobsDry() {
+    const r = await act('runJobs', { dryRun: true });
+    const list = (r.wouldPost || []).map(x => `<li>${esc(S.kids[x.kid] ? S.kids[x.kid].name : x.kid)}: ${x.type === 'interest' ? '🌱 interest' : '💵 allowance'} to ${x.bucket} ${fmt(x.cents)} <span class="muted">(${esc(x.date)})</span></li>`).join('');
+    sheet(`<div class="sheet-h"><b>🧪 Scheduled jobs (dry run)</b><button class="x" data-act="closeSheet">×</button></div><p class="muted">Checked ${esc(r.now.date)} ${String(r.now.hour).padStart(2, '0')}:${String(r.now.minute).padStart(2, '0')} Pacific. Nothing was posted.</p>
+      <ul class="summary">${list || '<li>Nothing is due right now — allowance and interest are already up to date.</li>'}${(r.wouldFreeze || []).length ? `<li>📄 Would freeze ${r.wouldFreeze.length} monthly statement(s).</li>` : ''}</ul>
+      <p class="fine">Allowance: ${E.DOWS[S.settings.allowanceDow]}s at ${S.settings.allowanceHour || 8}:00. Interest: the 1st of each month, just after midnight.</p><button class="btn primary wide" data-act="closeSheet">OK</button>`);
+    return true;
+  },
+  closeSheet() { closeSheet(); return true; },
+  closeSheetBack(el, e) { if (e.target === el) closeSheet(); return true; },
+  ff(el) { const ev = el.dataset.n === 'week' ? E.advanceDays(S, 7) : E.advanceMonth(S); persist(); render(); sheet(`<div class="sheet-h"><b>⏩ Now it's ${fmtDayLong(S.today)}</b><button class="x" data-act="closeSheet">×</button></div><p class="demo-note">While time zoomed ahead:</p><ul class="summary">${summarize(ev)}</ul><button class="btn primary wide" data-act="closeSheet">Cool, show me</button>`); return true; },
+  resetAsk() { sheet(`<div class="sheet-h"><b>Reset the demo?</b><button class="x" data-act="closeSheet">×</button></div><p>This wipes everything you tried and puts back the starting demo history.</p><div class="actions"><button class="btn danger" data-act="reset">Yes, reset</button><button class="btn" data-act="closeSheet">Cancel</button></div>`); return true; },
+  reset() { S = freshState(); persist(); A.home(); closeSheet(); toast('Demo reset ↺'); },
+  pickEmoji() {
+    const cur = S.kids[ui.kid] && S.kids[ui.kid].emoji;
+    const cells = KID_EMOJIS.map(e => `<button type="button" class="emo ${e === cur ? 'on' : ''}" data-act="setEmoji" data-e="${e}" aria-label="Choose ${e}"><span>${e}</span></button>`).join('');
+    sheet(`<div class="sheet-h"><b>Pick your picture</b><button class="x" data-act="closeSheet" aria-label="Close">×</button></div>
+      <p class="muted">Choose a picture for your bank. You can change it anytime.</p>
+      <div class="emoji-grid">${cells}</div>`);
+    return true;
+  },
+  async setEmoji(el) {
+    const emoji = el.dataset.e;
+    if (!KID_EMOJIS.includes(emoji) || !ui.kid) return true;
+    rememberEmoji(ui.kid, emoji);
+    closeSheet();
+    if (!isReal()) { E.setKidEmoji(S, ui.kid, emoji); persist(); toast('Picture saved'); return; }
+    try {
+      await act('setKidEmoji', { emoji });
+      rememberEmoji(ui.kid, emoji);
+      toast('Picture saved');
+    } catch (err) {
+      // Until the bank script is updated, keep the picture on this device only.
+      if (err && (err.code === 'forbidden' || err.code === 'invalid')) toast('Picture saved on this device');
+      else throw err;
+    }
+  },
+  themeMenu() { return settingsMenu(); },
+
+  setTheme(el) { try { localStorage.setItem(THEME_KEY, el.dataset.t); } catch (e) {} applyTheme(); closeSheet(); toast(el.dataset.t === 'auto' ? 'Theme follows this device' : 'Theme set to ' + el.dataset.t); if (ui.screen === 'parent' && ui.ptab === 'settings') return; return true; },
+  projMode(el) { ui.projMode = el.dataset.m; },
+  projSave(el) {
+    ui.weeklySave = +el.value;
+    const box = document.getElementById('proj-live');
+    if (box && ui.kid) box.innerHTML = projInner(S.kids[ui.kid]);
+    const cap = S.settings.allowanceCents, v = weeklySaveFor(S.kids[ui.kid]);
+    const lab = el.previousElementSibling; if (lab && lab.tagName === 'LABEL') lab.innerHTML = 'Each week, put this much in Save <b>' + fmt(v) + '</b>';
+    const nums = el.nextElementSibling; if (nums && nums.classList.contains('split-nums')) nums.innerHTML = `<span class="sp">💸 Spend <b>${fmt(cap - v)}</b></span><span class="sv">🐷 Save <b>${fmt(v)}</b></span>`;
+    return true;
+  },
+};
+
+
+
+function parsePairToken(data) {
+  const raw = String(data || '').trim();
+  try {
+    const u = new URL(raw);
+    const t = u.searchParams.get('pair');
+    if (t) return t.replace(/[^a-fA-F0-9]/g, '');
+  } catch (e) {}
+  const m = raw.match(/[?&]pair=([a-fA-F0-9]+)/i);
+  return m ? m[1] : '';
+}
+let scanStream = null, scanTimer = 0, pairClock = 0;
+function stopScan() {
+  if (scanTimer) cancelAnimationFrame(scanTimer);
+  scanTimer = 0;
+  if (scanStream) { try { scanStream.getTracks().forEach(t => t.stop()); } catch (e) {} }
+  scanStream = null;
+}
+function stopPairClock() { if (pairClock) clearInterval(pairClock); pairClock = 0; }
+function startPairClock() {
+  stopPairClock();
+  const tick = () => {
+    const el = document.getElementById('pair-left');
+    const box = document.getElementById('pair-qr');
+    if (!ui.pair || !el) return;
+    const sec = Math.max(0, Math.ceil((ui.pair.exp - Date.now()) / 1000));
+    el.textContent = sec ? 'Expires in ' + Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0') : 'This code expired';
+    if (box) box.classList.toggle('expired', sec === 0);
+    if (!sec) stopPairClock();
+  };
+  tick();
+  pairClock = setInterval(tick, 250);
+}
+function drawPairQr() {
+  const el = document.getElementById('pair-qr');
+  if (!el || !ui.pair || typeof qrcode !== 'function') return;
+  try {
+    const qr = qrcode(0, 'M');
+    qr.addData(pairLink(ui.pair.token));
+    qr.make();
+    el.innerHTML = qr.createSvgTag(8, 2);
+  } catch (e) {}
+}
+async function startScan() {
+  stopScan();
+  const video = document.getElementById('pair-video');
+  const note = document.getElementById('scan-note');
+  if (!video) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    if (note) note.textContent = 'Camera isn’t available on this device. Type the 8-digit code instead.';
+    return;
+  }
+  try {
+    scanStream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' } } });
+    video.srcObject = scanStream;
+    video.setAttribute('playsinline', 'true');
+    await video.play();
+    const canvas = document.createElement('canvas');
+    const tick = () => {
+      if (!scanStream) return;
+      if (video.readyState >= 2 && video.videoWidth && typeof jsQR === 'function') {
+        canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(video, 0, 0);
+        const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const found = jsQR(img.data, img.width, img.height, { inversionAttempts: 'attemptBoth' });
+        if (found && found.data) {
+          const token = parsePairToken(found.data);
+          if (token) {
+            stopScan();
+            redeemAndConnect({ token }).then(() => { persist(); render(); }, err => { handleErr(err); persist(); render(); });
+            return;
+          }
+        }
+      }
+      scanTimer = requestAnimationFrame(tick);
+    };
+    scanTimer = requestAnimationFrame(tick);
+  } catch (e) {
+    if (note) note.textContent = 'Camera isn’t available. Type the 8-digit code instead.';
+  }
+}
+function afterRender() {
+  if (ui.screen === 'pair') { drawPairQr(); startPairClock(); } else stopPairClock();
+  if (ui.screen === 'scan' && !ui.busy) startScan();
+  else if (ui.screen !== 'scan') stopScan();
+  if (ui.screen === 'pin' || ui.screen === 'parentCode') focusPinInput();
+  drawInviteQr(); drawGoogleButton();
+  if (ui.tour) drawTour(false); else maybeAutoTour();
+}
+async function startPair() {
+  ui.busy = true; render();
+  try {
+    const rec = isReal() ? (await api('createPairToken')).result : demoCreatePair();
+    if (!rec || !rec.token || !rec.short) throw new Error('Could not make a pairing code. Try again.');
+    ui.pair = { token: rec.token, short: rec.short, exp: Date.now() + (rec.expiresIn || 300) * 1000 };
+    ui.screen = 'pair';
+  } finally { ui.busy = false; }
+}
+async function redeemAndConnect({ token, short }) {
+  if (sess && sess.role === 'parent') throw new Error('This device is signed in as a grown-up. Scan the code on the kid\'s device instead.');
+  ui.busy = true; render();
+  try {
+    const res = await apiCall('redeemPairToken', { args: { token, short, label: deviceLabel('Kid device') } });
+    const r = res && res.result;
+    if (!r || !r.deviceToken) throw new Error('That code did not work. Ask a grown-up for a new one.');
+    dev = { mode: 'real', v: 2, apiUrl: apiBase(), familyId: r.familyId, deviceToken: r.deviceToken }; setJSON(DEVICE_KEY, dev);
+    sess = null; setJSON(SESSION_KEY, null);
+    await refreshProfiles();
+    S = profileState(profiles); ui.screen = 'home'; ui.pair = null;
+    stopScan();
+    try { history.replaceState({}, '', location.pathname + (location.hash || '')); } catch (e) {}
+    setSync('ok'); toast('This device is connected 🎉');
+  } finally { ui.busy = false; }
+}
+const deviceLabel = base => { const ua = navigator.userAgent || ''; const kind = /iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1) ? 'iPad' : /iPhone/.test(ua) ? 'iPhone' : /Android/.test(ua) ? 'Android' : 'Browser'; return base + ' · ' + kind; };
+function clearSignup() { ui.signup = null; setJSON('piggy-bank-signup-v1', null, sessionStorage); }
+function kidFields(fd, isNew) {
+  const name = String(fd.get('name') || '').trim(), pin = String(fd.get('pin') || ''), pin2 = String(fd.get('pin2') || '');
+  if (!name) throw new Error('Type a name.');
+  if (isNew || pin || pin2) {
+    if (!/^\d{4}$/.test(pin)) throw new Error('The PIN is exactly 4 numbers.');
+    if (pin !== pin2) throw new Error('Those two PINs don’t match.');
+  }
+  const out = { name, emoji: fd.get('emoji'), color: fd.get('color') };
+  if (pin) out.pin = pin;
+  return out;
+}
+let appleLoading = null;
+function loadAppleJs() {
+  if (window.AppleID) return Promise.resolve();
+  if (appleLoading) return appleLoading;
+  appleLoading = new Promise((ok, bad) => {
+    const s = document.createElement('script');
+    s.src = 'https://appleid.cdn-apple.com/appleauth/static/jsapi/appleid/1/en_US/appleid.auth.js';
+    s.onload = () => ok(); s.onerror = () => { appleLoading = null; bad(new Error('Could not load Sign in with Apple. Check the Wi-Fi and try again.')); };
+    document.head.appendChild(s);
+  });
+  return appleLoading;
+}
+async function getAppleSignIn() {
+  if (!APPLE_CLIENT_ID) throw new Error('Sign in with Apple is not set up yet.');
+  await loadAppleJs();
+  const state = newReqId();
+  window.AppleID.auth.init({ clientId: APPLE_CLIENT_ID, scope: 'name email', redirectURI: APPLE_REDIRECT_URI || appUrl(), state, usePopup: true });
+  let r;
+  try { r = await window.AppleID.auth.signIn(); }
+  catch (e) { if (e && (e.error === 'popup_closed_by_user' || e.error === 'user_cancelled_authorize')) return null; throw new Error('Apple sign-in did not finish. Try again.'); }
+  const idToken = r && r.authorization && r.authorization.id_token;
+  if (!idToken) throw new Error('Apple sign-in did not finish. Try again.');
+  if (r.authorization.state && r.authorization.state !== state) throw new Error('Apple sign-in did not match. Try again.');
+  return { idToken, user: r.user || null };
+}
+async function appleSignIn() {
+  const got = await getAppleSignIn(); if (!got) return;
+  const { idToken, user } = got; const r = { user };
+  ui.busy = true; render();
+  try {
+    // Apple only includes the name the very first time someone signs in.
+    const res = await apiCall('authOidc', { args: { provider: 'apple', idToken, user: r.user || null } });
+    await afterParentAuth(res);
+  } finally { ui.busy = false; }
+}
+async function afterParentAuth(res) {
+  if (res.needsFamily) {
+    if (ui.invite) {
+      const j = await apiCall('acceptInvite', { args: { signupToken: res.signupToken, code: ui.invite, parentName: (res.pending && res.pending.name || '').split(' ')[0] } });
+      const code = ui.invite; ui.invite = '';
+      try { history.replaceState({}, '', location.pathname); } catch (e) {}
+      await startParentSession(j);
+      ui.screen = 'parent'; ui.ptab = 'overview'; toast('You joined the family bank 🎉');
+      return code;
+    }
+    if (isReal() && dev.familyId) throw new Error('That Apple ID isn’t part of this family bank yet. Ask for an invite.');
+    ui.signup = { token: res.signupToken, name: (res.pending && res.pending.name) || '', exp: Date.now() + 25 * 60 * 1000 };
+    setJSON('piggy-bank-signup-v1', ui.signup, sessionStorage);
+    ui.screen = 'setup'; ui.setupStep = 'family';
+    return;
+  }
+  if (isReal() && dev.familyId && dev.familyId !== res.familyId) {
+    apiCall('logout', { token: res.token }).catch(() => {});
+    throw new Error('That Apple ID belongs to a different family bank.');
+  }
+  if (ui.invite) { ui.invite = ''; try { history.replaceState({}, '', location.pathname); } catch (e) {} toast('You already belong to a family bank — signed you in.'); }
+  await startParentSession(res);
+  ui.screen = 'parent'; ui.ptab = 'overview';
+}
+async function startParentSession(res) {
+  sess = { token: res.token, role: 'parent', parent: res.parent, ttl: res.ttl, exp: Date.now() + ((res.ttl || 3600) - 60) * 1000 }; setJSON(SESSION_KEY, sess);
+  const prev = isReal() ? dev : (dev && dev.real) || null;
+  dev = { mode: 'real', v: 2, apiUrl: apiBase(), familyId: res.familyId, deviceToken: prev && prev.familyId === res.familyId ? prev.deviceToken : undefined };
+  setJSON(DEVICE_KEY, dev);
+  const st = await api('state'); S = st.state;
+  ui.parent = S.parents.find(p => p.id === res.parent) || { id: res.parent, name: 'Grown-up', emoji: '🙂' };
+  // Let kids log in on this grown-up's device too ("Switch to kids").
+  if (!dev.deviceToken) {
+    try {
+      const pr = (await api('createPairToken')).result;
+      const rd = (await apiCall('redeemPairToken', { args: { token: pr.token, label: deviceLabel('Grown-up device') } })).result;
+      dev.deviceToken = rd.deviceToken; setJSON(DEVICE_KEY, dev);
+    } catch (e) {}
+  }
+  refreshProfiles();
+  setSync('ok');
+}
+function drawInviteQr() {
+  const el = document.getElementById('invite-qr');
+  if (!el || el.dataset.drawn || typeof qrcode !== 'function') return;
+  try { const qr = qrcode(0, 'M'); qr.addData(el.dataset.link); qr.make(); el.innerHTML = qr.createSvgTag(6, 2); el.dataset.drawn = '1'; } catch (e) {}
+}
+async function tryPairFromUrl() {
+  let token = '';
+  try { token = (new URLSearchParams(location.search).get('pair') || '').replace(/[^a-fA-F0-9]/g, ''); } catch (e) {}
+  if (!token) return;
+  try { await redeemAndConnect({ token }); persist(); render(); }
+  catch (err) { handleErr(err); persist(); render(); }
+}
+
+function render() {
+  applyEmojiOverrides();
+  if (!isReal() && S.chores) E.spawnChores(S);
+  const app = $('#app'); const scr = ui.screen; let html;
+  if (scr === 'welcome') html = viewWelcome(); else if (scr === 'home') html = viewHome(); else if (scr === 'pin') html = viewPin(); else if (scr === 'parentCode') html = viewParentCode(); else if (scr === 'parentWho') html = viewParentWho(); else if (scr === 'pair') html = viewPair(); else if (scr === 'scan') html = viewScan(); else if (scr === 'setup') html = viewSetup(); else if (scr === 'parentSignIn') html = viewParentSignIn();
+  else if (scr === 'kid') { const k = S.kids[ui.kid]; html = kidShell(ui.tab === 'give' && ui.charity ? kidCharityDetail(k) : { home: kidHome, spend: kidSpend, save: kidSave, give: kidGive, grow: kidGrow, stmts: kidStmts }[ui.tab](k)); }
+  else if (scr === 'board') html = boardView();
+  else if (ui.ptab === 'settings') html = parentShell(pSettings());
+  else if (ui.ptab === 'chores') html = parentShell(pChores());
+  else if (ui.pKid && S.kids[ui.pKid]) html = parentShell(pKidDetail(S.kids[ui.pKid]));
+  else html = parentShell(pOverview());
+  app.className = 'screen-' + scr + (scr === 'parent' && ui.ptab === 'settings' ? ' ptab-settings' : ''); app.innerHTML = html;
+  afterRender();
+}
+
+{ const homeBase = A.home; A.home = function (el) { const r = homeBase.call(A, el); if (ui.screen === 'home' && (ui.boardMode || kitchenOn())) { ui.screen = 'board'; ui.board = null; loadBoard(); } return r; }; }
+document.addEventListener('click', e => {
+  const el = e.target.closest('[data-act]'); if (!el || el.matches('input, select, textarea')) return;
+  const f = A[el.dataset.act]; if (!f) return; let r;
+  try { r = f(el, e); } catch (err) { handleErr(err); persist(); render(); return; }
+  if (r && typeof r.then === 'function') { r.then(skip => { persist(); if (skip !== true) render(); }, err => { handleErr(err); persist(); render(); }); return; }
+  persist(); if (r !== true) render();
+});
+document.addEventListener('change', e => { if (e.target.matches('input[data-act=toggleKitchen]')) { A.toggleKitchen(e.target); render(); return; } if (e.target.matches('form[data-form=chore] select[name=kind]')) { const f = e.target.form, k = e.target.value; f.querySelector('.kind-days').classList.toggle('hide', k !== 'days'); f.querySelector('.kind-once').classList.toggle('hide', k !== 'once'); return; } const rf = e.target && e.target.closest && e.target.closest('form[data-form="rules"]'); if (rf) rf.dispatchEvent(new Event('input', { bubbles: true })); if (e.target.matches('input[data-act=pAction]')) { A.pAction(e.target); render(); } });
+document.addEventListener('input', e => {
+  if (e.target && e.target.id === 'pin-type') { onPinInput(e); return; }
+  const rf = e.target && e.target.closest && e.target.closest('form[data-form="rules"]');
+  if (rf) { try { const fd = new FormData(rf); const pv = document.getElementById('rules-preview'); const sp = E.parseBps(String(fd.get('spend') || '')), af = E.parseBps(String(fd.get('after') || '')), te = E.parseBps(String(fd.get('teaser') || '')); if (pv && sp !== null && af !== null && te !== null) pv.textContent = rulesPreviewText({ teaserOn: fd.get('teaserOn') === 'on', teaser: te, after: af, spend: sp }); } catch (x) {} return; }
+  const el = e.target.closest('[data-act=projSave]'); if (!el) return;
+  try { A.projSave(el); } catch (err) { toast(err.message, true); }
+});
+window.addEventListener('resize', () => { if (ui.tour) drawTour(false); });
+document.addEventListener('keydown', e => { if (ui.tour) { if (e.key === 'Escape') endTour(false); else if (e.key === 'ArrowRight' || e.key === 'Enter') { tourGo(1); e.preventDefault(); } else if (e.key === 'ArrowLeft') tourGo(-1); return; }
+  if (ui.screen !== 'pin' && ui.screen !== 'parentCode') return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.target && e.target.id === 'pin-type') {
+    if (e.key === 'Enter') { e.preventDefault(); pinEntry('ok'); }
+    return;
+  }
+  if (e.key === 'Backspace') { e.preventDefault(); pinEntry('back'); }
+  else if (e.key === 'Enter') { e.preventDefault(); pinEntry('ok'); }
+  else if (/^[0-9]$/.test(e.key)) { e.preventDefault(); pinEntry(e.key); }
+});
+document.addEventListener('submit', e => {
+  if (e.target && e.target.closest('form.pin-type-form')) { e.preventDefault(); pinEntry('ok'); return; }
+  const f = e.target.closest('form[data-form]'); if (!f) return; e.preventDefault();
+  const showErr = err => { if (err && (err.code === 'session' || err.code === 'family')) { handleErr(err); render(); return; } const p = document.querySelector(`form[data-form="${f.dataset.form}"] .form-err`) || f.querySelector('.form-err'); if (p) p.textContent = err.message; else toast(err.message, true); };
+  if (ui.busy) { toast('Hang on — still saving…'); return; }
+  let r; const fd = new FormData(f);
+  try { r = forms[f.dataset.form](fd); } catch (err) { showErr(err); return; }
+  Promise.resolve(r).then(() => { persist(); render(); }, err => { if (f.dataset.form === 'createFamily') render(); showErr(err); });
+});
+if (kitchenOn() && ui.screen === 'home') { ui.screen = 'board'; loadBoard(); }
+render(); setSync('ok');
+loadFeatures().then(() => { if (ui.screen === 'welcome' || ui.screen === 'parentSignIn' || (ui.screen === 'parent' && ui.ptab === 'settings')) render(); });
+if (isReal()) { if (profiles && profiles.familyName) ui.familyName = profiles.familyName; refreshProfiles(); if (sess) refresh(true); }
+tryPairFromUrl();
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refresh(); });
+window.addEventListener('focus', () => refresh());
+window.addEventListener('online', () => refresh());
+setInterval(() => { if (document.visibilityState === 'visible') refresh(); }, 45000);
+let lastTouch = Date.now();
+['pointerdown', 'keydown', 'touchstart'].forEach(ev => document.addEventListener(ev, () => { lastTouch = Date.now(); }, { passive: true, capture: true }));
+setInterval(() => {
+  const idle = Date.now() - lastTouch;
+  if (!(ui.boardMode || kitchenOn())) return;
+  if ((ui.screen === 'kid' || ui.screen === 'pin') && idle > 120000) { A.home(); render(); toast('Locked — tap your name to come back'); }
+  else if (kitchenOn() && parentIn() && idle > 180000) { A.home(); render(); toast('Signed out to keep things private'); }
+}, 5000);
+setInterval(() => { if (ui.screen === 'board' && document.visibilityState === 'visible' && !$('#sheet-root').innerHTML) loadBoard(); }, 20000);
+if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js?v=16').catch(() => {});
+window.__bank = { get state() { return S; }, get dev() { return dev; }, get sess() { return sess; }, ui, E, render, refresh, applyTheme, setTheme: t => { try { localStorage.setItem(THEME_KEY, t); } catch (e) {} applyTheme(); }, setFeatures: f => { apiFeatures = Object.assign({}, apiFeatures, f || {}); } };
